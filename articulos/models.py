@@ -287,14 +287,15 @@ class AutorArticulo(models.Model):
 
 
 # ---------------------------------------------------------------------------
-# VERSIONES DEL ARCHIVO PDF DEL ARTÍCULO (HU-16)
+# VERSIONES DEL ARCHIVO PDF DEL ARTÍCULO (HU-16 y HU-23)
 # ---------------------------------------------------------------------------
 class VersionArticulo(models.Model):
     """
     Archivo PDF de una versión del artículo (tabla "version_articulo").
 
     Un artículo entrega varias versiones durante la conferencia:
-      - INICIAL:    el manuscrito de la postulación y sus reemplazos (HU-16 y HU-23).
+      - INICIAL:    el manuscrito de la postulación (HU-16) y cada reemplazo que
+                    el autor sube antes del cierre (HU-23): versión 1, 2, 3...
       - CORRECCION: la versión corregida después de la revisión.
       - FINAL:      la versión final para la publicación.
 
@@ -324,6 +325,15 @@ class VersionArticulo(models.Model):
     # Ruta del archivo dentro del bucket, por ejemplo "articulos/7/<uuid>.pdf".
     ruta_pdf = models.CharField("ruta del PDF", max_length=500)
 
+    # Nombre con el que el autor subió el archivo, por ejemplo "manuscrito.pdf".
+    # En el bucket el archivo se guarda con un UUID; este nombre es el que ve
+    # el usuario en el historial de versiones (HU-24, criterio 2).
+    nombre_archivo = models.CharField("nombre del archivo", max_length=255, blank=True, default="")
+
+    # Peso del archivo en bytes, para mostrarlo en el historial (HU-24).
+    # Es NULL en las versiones subidas antes de la HU-23.
+    tamano_bytes = models.PositiveIntegerField("tamaño en bytes", null=True, blank=True)
+
     fecha_subida = models.DateTimeField("fecha de subida", auto_now_add=True)
 
     class Meta:
@@ -332,15 +342,24 @@ class VersionArticulo(models.Model):
         verbose_name_plural = "versiones del artículo"
         ordering = ["articulo", "numero"]
 
-        # Reglas también en la base de datos: cada número es único por artículo
-        # y las versiones comienzan en 1. HU-23 conserva versiones iniciales
-        # anteriores y registra cada reemplazo con el número siguiente.
+        # Reglas también en la base de datos:
+        #   - un artículo no repite un número de versión (HU-16);
+        #   - los números empiezan en 1;
+        #   - el archivo pesa máximo 10 MB (HU-16 y HU-23, criterio 2).
+        # La HU-23 quitó la regla "la versión INICIAL es siempre la número 1":
+        # cada reemplazo es una nueva versión INICIAL con el número siguiente,
+        # y las anteriores se conservan (criterio 3).
         constraints = [
             models.UniqueConstraint(
                 fields=["articulo", "numero"], name="uk_version_articulo_numero"
             ),
             models.CheckConstraint(
                 condition=Q(numero__gte=1), name="ck_version_articulo_numero_positivo"
+            ),
+            models.CheckConstraint(
+                condition=Q(tamano_bytes__isnull=True)
+                | Q(tamano_bytes__gte=1, tamano_bytes__lte=10 * 1024 * 1024),
+                name="ck_version_articulo_tamano_max_10mb",
             ),
         ]
 
