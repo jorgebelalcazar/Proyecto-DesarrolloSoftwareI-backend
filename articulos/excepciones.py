@@ -35,17 +35,21 @@ class ArticuloNoEditable(APIException):
     default_code = "articulo_no_editable"
 
 
-class VersionInicialExistente(APIException):
+class VersionSimultanea(APIException):
     """
-    El artículo ya tiene su PDF inicial. Responde 400 (HU-16).
+    Dos cargas del mismo artículo intentaron registrar el mismo número de
+    versión al mismo tiempo. Responde 400 (HU-23).
 
-    La versión inicial es una sola, la número 1. Las versiones siguientes
-    (corrección y final) se suben en sus propias historias de usuario.
+    Lo detecta la restricción uk_version_articulo_numero de la base de datos.
+    La carga que pierde borra su archivo del bucket y el autor puede reintentar.
     """
 
     status_code = status.HTTP_400_BAD_REQUEST
-    default_detail = "El artículo ya tiene su PDF inicial cargado."
-    default_code = "version_inicial_existente"
+    default_detail = (
+        "No se pudo registrar la versión porque se recibió otra carga al mismo tiempo. "
+        "Intente nuevamente."
+    )
+    default_code = "version_simultanea"
 
 
 class AlmacenamientoNoDisponible(APIException):

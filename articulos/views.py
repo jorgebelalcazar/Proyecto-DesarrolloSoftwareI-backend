@@ -14,6 +14,7 @@ Vistas (endpoints) del dominio de artículos.
 import logging
 
 from django.db import IntegrityError, transaction
+from django.db.models import Max
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
 from rest_framework.filters import SearchFilter
@@ -29,7 +30,7 @@ from .excepciones import (
     AlmacenamientoNoDisponible,
     ArticuloNoEditable,
     DeshabilitacionNoPermitida,
-    VersionInicialExistente,
+    VersionSimultanea,
 )
 from .filters import ArticuloCatalogoFilter, ArticuloFilter
 from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo
@@ -254,23 +255,25 @@ class MisArticulosView(generics.ListAPIView):
 
 class SubirVersionInicialView(generics.GenericAPIView):
     """
-    POST /api/articulos/{id}/versiones/   (HU-16)
+    POST /api/articulos/{id}/versiones/   (HU-16 y HU-23)
 
-    Sube el PDF inicial del artículo a Supabase Storage y lo registra en
-    VERSION_ARTICULO como la versión 1, de tipo INICIAL.
+    Sube el PDF del artículo a Supabase Storage y lo registra en
+    VERSION_ARTICULO como una versión INICIAL:
+      - la primera carga es la versión 1 (HU-16);
+      - cada reemplazo antes del cierre es la versión siguiente: 2, 3...
+        Las versiones anteriores y sus archivos se conservan (HU-23).
 
     Entrada (multipart/form-data): un campo "archivo" con el PDF.
 
-    Requiere:
-      - Token JWT en el encabezado Authorization.
-      - Rol activo AUTOR.
-      - Ser el autor responsable del artículo.
+    Quién puede usarlo: solo el autor responsable del artículo, con el rol
+    activo AUTOR (HU-23, criterio 1).
 
     Respuestas:
       - 201 Created:      la versión registrada (sin la ruta privada del bucket).
-      - 400 Bad Request:  el archivo no es un PDF válido o pesa más de 10 MB
-                          (error en "archivo"); o el artículo ya tiene su PDF
-                          inicial, está deshabilitado o su plazo venció ("detail").
+      - 400 Bad Request:  el archivo no es un PDF válido, su MIME no es
+                          application/pdf o pesa más de 10 MB (error en
+                          "archivo"); o el artículo está deshabilitado, su
+                          plazo venció u otra carga llegó al mismo tiempo ("detail").
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no es AUTOR, o el artículo es de otro autor.
       - 404 Not Found:    no existe un artículo con ese id.
@@ -294,53 +297,79 @@ class SubirVersionInicialView(generics.GenericAPIView):
         # Paso 1: buscar el artículo y revisar los permisos (404 o 403).
         articulo = self.get_object()
 
-        # Paso 2: el artículo debe seguir siendo editable (400).
+        # Paso 2: el artículo debe seguir siendo editable (400). Se revisa
+        # ANTES de subir, para no gastar espacio en Supabase en vano.
         motivo = articulo.motivo_no_editable()
         if motivo:
             raise ArticuloNoEditable(motivo)
 
-        # Paso 3: solo hay un PDF inicial por artículo (400). Se revisa ANTES
-        # de subir, para no gastar espacio en Supabase con un archivo que no
-        # se va a registrar.
-        if articulo.versiones.filter(tipo=VersionArticulo.Tipo.INICIAL).exists():
-            raise VersionInicialExistente()
-
-        # Paso 4: validar el archivo: .pdf, <= 10 MB y firma %PDF (400).
+        # Paso 3: validar el archivo: .pdf, MIME, <= 10 MB y firma %PDF (400).
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         archivo = serializer.validated_data["archivo"]
 
-        # Paso 5: subir el PDF al bucket privado (503 si Supabase falla).
+        # Paso 4: subir el PDF al bucket privado (503 si Supabase falla).
+        # Se sube FUERA de la transacción: una subida de hasta 10 MB tarda,
+        # y no debe tener bloqueada una fila de la base de datos mientras tanto.
+        # Cada carga usa una ruta nueva (UUID): nunca pisa un PDF anterior.
         try:
             ruta = subir_pdf_articulo(articulo.id, archivo)
         except Exception as error:
             logger.exception("No se pudo subir el PDF del artículo %s.", articulo.id)
             raise AlmacenamientoNoDisponible() from error
 
-        # Paso 6: registrar la versión 1. Si falla, se borra el PDF recién
-        # subido, para que no quede un archivo sin registro en el bucket.
+        # Paso 5: registrar la versión con el número siguiente. Si algo falla,
+        # se borra el PDF recién subido para que no quede huérfano en el bucket.
         try:
-            with transaction.atomic():
-                version = VersionArticulo.objects.create(
-                    articulo=articulo,
-                    tipo=VersionArticulo.Tipo.INICIAL,
-                    numero=1,
-                    ruta_pdf=ruta,
-                )
+            version = registrar_version_inicial(articulo.id, ruta, archivo)
         except Exception as error:
             borrar_pdf_huerfano(ruta)
-            # Dos subidas al mismo tiempo: ambas pasaron el paso 3, pero la
+            # Dos cargas al mismo tiempo calcularon el mismo número: la
             # restricción uk_version_articulo_numero solo deja guardar una.
             if isinstance(error, IntegrityError):
-                raise VersionInicialExistente() from error
+                raise VersionSimultanea() from error
             raise
 
         return Response(VersionArticuloSerializer(version).data, status=status.HTTP_201_CREATED)
 
 
+def registrar_version_inicial(articulo_id, ruta, archivo):
+    """
+    Registra en VERSION_ARTICULO la siguiente versión INICIAL del artículo (HU-23).
+
+    Todo ocurre en una transacción con la fila del artículo bloqueada
+    (select_for_update): si llegan dos cargas a la vez, la segunda espera a
+    que termine la primera y calcula su número después. Así no se repiten.
+
+    Dentro del bloqueo se vuelve a revisar que el artículo sea editable:
+    mientras el PDF subía, el plazo pudo cerrar o el comité pudo deshabilitarlo.
+    """
+    with transaction.atomic():
+        # of=("self",): bloquea solo la fila del artículo, no la de la conferencia.
+        articulo = (
+            Articulo.objects.select_for_update(of=("self",))
+            .select_related("conferencia")
+            .get(pk=articulo_id)
+        )
+
+        motivo = articulo.motivo_no_editable()
+        if motivo:
+            raise ArticuloNoEditable(motivo)
+
+        ultimo = articulo.versiones.aggregate(maximo=Max("numero"))["maximo"] or 0
+        return VersionArticulo.objects.create(
+            articulo=articulo,
+            tipo=VersionArticulo.Tipo.INICIAL,
+            numero=ultimo + 1,
+            ruta_pdf=ruta,
+            nombre_archivo=archivo.name[:255],
+            tamano_bytes=archivo.size,
+        )
+
+
 def borrar_pdf_huerfano(ruta):
     """
-    Intenta borrar del bucket un PDF que no quedó registrado (HU-16).
+    Intenta borrar del bucket un PDF que no quedó registrado (HU-16 y HU-23).
 
     Si tampoco se puede borrar, solo se deja en el log: el error que importa
     es el original, y es el que se le responde al usuario.

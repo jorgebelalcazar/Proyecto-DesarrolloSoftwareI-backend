@@ -1,14 +1,17 @@
 """
-Pruebas de la carga del PDF inicial del artículo (HU-16).
+Pruebas de la carga y reemplazo del PDF inicial del artículo (HU-16 y HU-23).
 
 Endpoint: POST /api/articulos/{id}/versiones/
 
-Cubren el caso de prueba CP-12 de la subtarea de QA HU-16.5:
-  - un PDF válido de 2 MB se acepta;
-  - un PDF de 12 MB y un archivo .docx se rechazan en el servidor.
-Y además: firma %PDF, límite exacto de 10 MB, permisos, plazo, versión
-inicial única, fallos de Supabase, limpieza de archivos huérfanos y las
-reglas de la tabla version_articulo en la base de datos.
+Cubren los casos de prueba de QA:
+  - CP-12 (HU-16.5): un PDF válido de 2 MB se acepta; uno de 12 MB y un
+    archivo .docx se rechazan en el servidor.
+  - CP-19a (HU-23.3a): un reemplazo crea la versión 2 y conserva la 1.
+  - CP-19b (HU-23.3b): se rechazan el peso > 10 MB, el formato inválido y
+    la carga fuera de plazo.
+Y además: MIME y firma %PDF, límite exacto de 10 MB, permisos, cargas
+simultáneas, plazo que cierra durante la subida, fallos de Supabase,
+limpieza de archivos huérfanos y las reglas de la tabla version_articulo.
 
 Las pruebas NO se conectan con Supabase: la subida se reemplaza con
 unittest.mock.patch. Así no dependen de internet ni llenan el bucket real.
@@ -63,14 +66,14 @@ def crear_conferencia(dias_para_cerrar=30):
     )
 
 
-def pdf(nombre="manuscrito.pdf", tamano=1024, contenido=None):
+def pdf(nombre="manuscrito.pdf", tamano=1024, contenido=None, content_type="application/pdf"):
     """
     Archivo de prueba. Por defecto, un PDF de "tamano" bytes que empieza
     con la firma %PDF-.
     """
     if contenido is None:
         contenido = b"%PDF-" + b"x" * (tamano - 5)
-    return SimpleUploadedFile(nombre, contenido, content_type="application/pdf")
+    return SimpleUploadedFile(nombre, contenido, content_type=content_type)
 
 
 # El nombre que se reemplaza es el que usa la vista: "articulos.views.<función>".
@@ -117,7 +120,10 @@ class SubirVersionInicialTests(APITestCase):
 
         self.assertEqual(
             set(respuesta.data),
-            {"id", "articulo", "tipo", "tipo_nombre", "numero", "fecha_subida"},
+            {
+                "id", "articulo", "tipo", "tipo_nombre", "numero",
+                "nombre_archivo", "tamano_bytes", "fecha_subida",
+            },
         )
         self.assertEqual(respuesta.data["tipo_nombre"], "Inicial")
 
@@ -135,6 +141,7 @@ class SubirVersionInicialTests(APITestCase):
             "CP-12: PDF de 12 MB": pdf(tamano=12 * UN_MB),
             "un byte más de 10 MB": pdf(tamano=10 * UN_MB + 1),
             "CP-12: archivo .docx": pdf(nombre="manuscrito.docx"),
+            "MIME incorrecto": pdf(content_type="application/octet-stream"),
             "PDF sin firma %PDF": pdf(contenido=b"PK\x03\x04 un docx renombrado"),
             "archivo vacío": pdf(contenido=b""),
         }
@@ -178,20 +185,77 @@ class SubirVersionInicialTests(APITestCase):
         respuesta = self.subir(pdf(), url=url)
         self.assertEqual(respuesta.status_code, status.HTTP_404_NOT_FOUND)
 
-    # ------------------------------------------- Reglas del artículo
-    def test_no_se_sube_un_segundo_pdf_inicial(self, subir, eliminar):
+    # ------------------------------------------- Reemplazo del PDF (HU-23)
+    def test_cp19a_reemplazo_registra_version_2_y_conserva_la_1(self, subir, eliminar):
         VersionArticulo.objects.create(
             articulo=self.articulo, tipo=VersionArticulo.Tipo.INICIAL,
             numero=1, ruta_pdf="articulos/1/anterior.pdf",
         )
+        subir.return_value = "articulos/1/reemplazo.pdf"
+
+        respuesta = self.subir(pdf())
+
+        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(respuesta.data["tipo"], VersionArticulo.Tipo.INICIAL)
+        self.assertEqual(respuesta.data["numero"], 2)
+        versiones = list(self.articulo.versiones.order_by("numero"))
+        self.assertEqual(len(versiones), 2)
+        self.assertEqual(versiones[0].ruta_pdf, "articulos/1/anterior.pdf")
+        self.assertEqual(versiones[1].ruta_pdf, "articulos/1/reemplazo.pdf")
+        subir.assert_called_once()
+        eliminar.assert_not_called()
+
+    def test_tercer_reemplazo_es_la_version_3(self, subir, eliminar):
+        self.subir(pdf())
+        self.subir(pdf())
+        respuesta = self.subir(pdf())
+
+        self.assertEqual(respuesta.data["numero"], 3)
+        self.assertEqual(
+            list(self.articulo.versiones.values_list("numero", flat=True)), [1, 2, 3]
+        )
+
+    def test_guarda_el_nombre_y_el_peso_del_archivo(self, subir, eliminar):
+        respuesta = self.subir(pdf(nombre="Mi manuscrito v2.pdf", tamano=2 * UN_MB))
+
+        self.assertEqual(respuesta.data["nombre_archivo"], "Mi manuscrito v2.pdf")
+        self.assertEqual(respuesta.data["tamano_bytes"], 2 * UN_MB)
+
+    def test_cargas_simultaneas_responden_400_y_borran_el_pdf_sobrante(self, subir, eliminar):
+        """
+        Simula la carrera: otra carga registró el mismo número primero y la
+        restricción uk_version_articulo_numero rechaza esta. Su archivo se
+        borra del bucket y el autor recibe un mensaje claro para reintentar.
+        """
+        with patch.object(VersionArticulo.objects, "create", side_effect=IntegrityError("duplicado")):
+            respuesta = self.subir(pdf())
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("al mismo tiempo", respuesta.data["detail"])
+        eliminar.assert_called_once_with(RUTA_FALSA)
+
+    def test_si_el_plazo_cierra_durante_la_subida_no_se_registra(self, subir, eliminar):
+        """
+        Mientras el PDF subía, el plazo venció. Dentro del bloqueo se vuelve a
+        revisar: la versión no se registra y el archivo se borra del bucket.
+        """
+        def cierra_el_plazo(articulo_id, archivo):
+            Conferencia.objects.filter(pk=self.conferencia.pk).update(
+                limite_postulacion=timezone.now() - timedelta(minutes=1)
+            )
+            return RUTA_FALSA
+
+        subir.side_effect = cierra_el_plazo
 
         respuesta = self.subir(pdf())
 
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(respuesta.data["detail"], "El artículo ya tiene su PDF inicial cargado.")
-        subir.assert_not_called()
+        self.assertIn("venció", respuesta.data["detail"])
+        self.assertFalse(VersionArticulo.objects.exists())
+        eliminar.assert_called_once_with(RUTA_FALSA)
 
-    def test_con_el_plazo_vencido_devuelve_400(self, subir, eliminar):
+    # ------------------------------------- Reglas del artículo (plazo y estado)
+    def test_cp19b_con_el_plazo_vencido_devuelve_400(self, subir, eliminar):
         self.articulo.conferencia = crear_conferencia(dias_para_cerrar=-1)
         self.articulo.save()
 
@@ -201,8 +265,15 @@ class SubirVersionInicialTests(APITestCase):
         self.assertIn("venció", respuesta.data["detail"])
         subir.assert_not_called()
 
+    def test_en_el_instante_limite_se_permite_el_reemplazo(self, subir, eliminar):
+        limite = self.articulo.conferencia.limite_postulacion
+
+        with patch("articulos.models.timezone.now", return_value=limite):
+            respuesta = self.subir(pdf())
+
+        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
+
     def test_articulo_deshabilitado_devuelve_400(self, subir, eliminar):
-        
         self.articulo.deshabilitar(self.comite, "Fuera del alcance temático del evento.")
 
         respuesta = self.subir(pdf())
@@ -221,27 +292,6 @@ class SubirVersionInicialTests(APITestCase):
         self.assertEqual(respuesta.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
         self.assertNotIn("conexión", respuesta.data["detail"])
         self.assertFalse(VersionArticulo.objects.exists())
-
-    def test_dos_subidas_simultaneas_borran_el_pdf_sobrante(self, subir, eliminar):
-        """
-        Simula la carrera: mientras este PDF sube, otra petición registra la
-        versión 1. La restricción de la base de datos rechaza la segunda, y
-        su archivo se borra del bucket.
-        """
-        def otra_peticion_gana(articulo_id, archivo):
-            VersionArticulo.objects.create(
-                articulo=self.articulo, tipo=VersionArticulo.Tipo.INICIAL,
-                numero=1, ruta_pdf="articulos/1/ganador.pdf",
-            )
-            return RUTA_FALSA
-
-        subir.side_effect = otra_peticion_gana
-
-        respuesta = self.subir(pdf())
-
-        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-        eliminar.assert_called_once_with(RUTA_FALSA)
-        self.assertEqual(VersionArticulo.objects.get().ruta_pdf, "articulos/1/ganador.pdf")
 
     def test_si_falla_el_registro_se_borra_el_pdf_subido(self, subir, eliminar):
         with patch.object(VersionArticulo.objects, "create", side_effect=RuntimeError("BD caída")):
@@ -311,20 +361,32 @@ class ReglasVersionArticuloTests(TestCase):
             articulo=self.articulo, tipo=tipo, numero=numero, ruta_pdf=f"articulos/x/{numero}.pdf"
         )
 
-    def test_rechaza_versiones_invalidas(self):
+    def test_rechaza_numeros_invalidos_y_repetidos(self):
         Tipo = VersionArticulo.Tipo
         self.crear(Tipo.INICIAL, 1)
         casos = {
             "número repetido": (Tipo.CORRECCION, 1),
             "número cero": (Tipo.CORRECCION, 0),
-            "segunda versión inicial": (Tipo.INICIAL, 2),
         }
         for caso, (tipo, numero) in casos.items():
             with self.subTest(caso=caso):
                 with self.assertRaises(IntegrityError), transaction.atomic():
                     self.crear(tipo, numero)
 
+    def test_acepta_reemplazos_iniciales_incrementales(self):
+        self.crear(VersionArticulo.Tipo.INICIAL, 1)
+        segunda = self.crear(VersionArticulo.Tipo.INICIAL, 2)
+        self.assertEqual(segunda.tipo, VersionArticulo.Tipo.INICIAL)
+        self.assertEqual(self.articulo.versiones.count(), 2)
+
     def test_acepta_la_correccion_despues_de_la_inicial(self):
         self.crear(VersionArticulo.Tipo.INICIAL, 1)
         self.crear(VersionArticulo.Tipo.CORRECCION, 2)
         self.assertEqual(self.articulo.versiones.count(), 2)
+
+    def test_rechaza_archivos_de_mas_de_10_mb(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            VersionArticulo.objects.create(
+                articulo=self.articulo, tipo=VersionArticulo.Tipo.INICIAL, numero=1,
+                ruta_pdf="articulos/x/1.pdf", tamano_bytes=10 * UN_MB + 1,
+            )

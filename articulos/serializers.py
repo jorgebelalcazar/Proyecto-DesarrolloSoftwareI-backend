@@ -341,7 +341,7 @@ class ArticuloCatalogoSerializer(ArticuloResumenSerializer):
 # ===========================================================================
 class SubirVersionInicialSerializer(serializers.Serializer):
     """
-    Archivo PDF que envía el autor (HU-16.2).
+    Archivo PDF que envía el autor (HU-16.2 y HU-23).
 
     Entrada (multipart/form-data): un campo "archivo" con el PDF.
     Los errores quedan en ese campo, igual que en el resto de la API:
@@ -352,17 +352,18 @@ class SubirVersionInicialSerializer(serializers.Serializer):
         error_messages={
             "required": "Debe adjuntar el PDF del artículo.",
             "empty": "El archivo está vacío.",
+            "invalid": "El archivo debe tener extensión .pdf.",
         },
     )
 
     def validate_archivo(self, archivo):
-        """Extensión .pdf, máximo 10 MB y firma %PDF (validadores_archivo.py)."""
+        """Extensión .pdf, MIME application/pdf, máximo 10 MB y firma %PDF (validadores_archivo.py)."""
         return validar_pdf(archivo)
 
 
 class VersionArticuloSerializer(serializers.ModelSerializer):
     """
-    Versión registrada del artículo, para la respuesta (HU-16).
+    Versión registrada del artículo, para la respuesta (HU-16 y HU-23).
 
     No incluye "ruta_pdf": el bucket es privado y la ruta no le sirve al
     front-end. Para ver el PDF, el detalle del artículo (HU-19) entrega un
@@ -373,7 +374,10 @@ class VersionArticuloSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = VersionArticulo
-        fields = ["id", "articulo", "tipo", "tipo_nombre", "numero", "fecha_subida"]
+        fields = [
+            "id", "articulo", "tipo", "tipo_nombre", "numero",
+            "nombre_archivo", "tamano_bytes", "fecha_subida",
+        ]
         read_only_fields = fields
 
 
