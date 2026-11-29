@@ -1,19 +1,42 @@
 """
 Serializadores del proceso de revisión y arbitraje.
 
-Solo validan la FORMA de los datos que llegan. Las reglas que necesitan
-consultar la base de datos (rol, conflicto de interés, evaluaciones ya
-entregadas) están en asignacion.py, dentro de la transacción.
+  - AsignacionManualSerializer (HU-26): valida la FORMA de la terna enviada.
+    Las reglas que consultan la base de datos (rol, conflicto de interés,
+    evaluaciones entregadas) están en asignacion.py, dentro de la transacción.
+  - RevisionBandejaSerializer (HU-27): una fila de la bandeja del jurado.
+  - RevisionDetalleSerializer (HU-27 y HU-28): la revisión abierta, con el
+    resumen del artículo y la rúbrica que el jurado debe calificar.
+
+Los serializadores de la bandeja NO se conectan con Supabase: los enlaces
+firmados llegan ya calculados en el contexto ("urls"), todos en una sola
+llamada (HU-24.1b).
 """
 
-from rest_framework import serializers
 from django.utils import timezone
-from articulos.almacenamiento import crear_url_firmada_pdf
-from .models import Revision
+from rest_framework import serializers
 
+from articulos.almacenamiento import VIGENCIA_URL_FIRMADA_SEGUNDOS
+
+from .models import Revision
 from .reglas import JURADOS_POR_ARTICULO
 
 
+def ultima_version(articulo):
+    """
+    Versión más reciente del PDF del artículo, la que el jurado evalúa, o None.
+
+    Usa las versiones ya precargadas con prefetch_related("articulo__versiones"):
+    como VersionArticulo se ordena por número (1, 2, 3...), la última de la
+    lista es la vigente, sin consultas adicionales.
+    """
+    versiones = list(articulo.versiones.all())
+    return versiones[-1] if versiones else None
+
+
+# ===========================================================================
+# HU-26: ASIGNACIÓN MANUAL
+# ===========================================================================
 class AsignacionManualSerializer(serializers.Serializer):
     """
     Jurados que el Comité elige para un artículo (HU-26).
@@ -37,12 +60,24 @@ class AsignacionManualSerializer(serializers.Serializer):
             raise serializers.ValidationError("Los jurados deben ser personas distintas.")
         return ids
 
-class AsignacionRevisionSerializer(serializers.ModelSerializer):
-    """
-    Formatea cada asignación de revisión para la bandeja del jurado (HU-27.2).
 
-    Incluye los metadatos del artículo, la fecha límite de revisión de la
-    conferencia y la URL firmada temporal de la última versión PDF subida.
+# ===========================================================================
+# HU-27: BANDEJA DEL JURADO
+# ===========================================================================
+class RevisionBandejaSerializer(serializers.ModelSerializer):
+    """
+    Una asignación en la bandeja del jurado (HU-27.1b, criterio 2).
+
+    Formato:
+      {"id": 12, "articulo_id": 7, "titulo": "...",
+       "linea_tematica": {"id": 1, "nombre": "Sistemas Inteligentes"},
+       "estado_revision": "PENDIENTE", "estado_revision_display": "Pendiente",
+       "decision": "", "fecha_asignacion": "...", "fecha_entrega": null,
+       "fecha_limite": "...", "puede_evaluar": true,
+       "version_pdf": 2, "url_pdf": "https://...?token=...", "vence_en_segundos": 900}
+
+    No incluye al autor ni a los coautores: el jurado evalúa el trabajo, no
+    a quién lo firma.
     """
 
     articulo_id = serializers.IntegerField(source="articulo.id", read_only=True)
@@ -51,65 +86,83 @@ class AsignacionRevisionSerializer(serializers.ModelSerializer):
     estado_revision = serializers.CharField(source="estado", read_only=True)
     estado_revision_display = serializers.CharField(source="get_estado_display", read_only=True)
     fecha_limite = serializers.DateTimeField(
-        source="articulo.conferencia.limite_revision",
-        read_only=True,
+        source="articulo.conferencia.limite_revision", read_only=True
     )
     puede_evaluar = serializers.SerializerMethodField()
     version_pdf = serializers.SerializerMethodField()
     url_pdf = serializers.SerializerMethodField()
+    vence_en_segundos = serializers.SerializerMethodField()
 
     class Meta:
         model = Revision
         fields = [
-            "id",
-            "articulo_id",
-            "titulo",
-            "linea_tematica",
-            "estado_revision",
-            "estado_revision_display",
-            "fecha_asignacion",
-            "fecha_limite",
-            "puede_evaluar",
-            "version_pdf",
-            "url_pdf",
+            "id", "articulo_id", "titulo", "linea_tematica",
+            "estado_revision", "estado_revision_display", "decision",
+            "fecha_asignacion", "fecha_entrega", "fecha_limite", "puede_evaluar",
+            "version_pdf", "url_pdf", "vence_en_segundos",
+        ]
+        read_only_fields = fields
+
+    def get_linea_tematica(self, revision):
+        linea = revision.articulo.linea_tematica
+        return {"id": linea.id, "nombre": linea.nombre}
+
+    def get_puede_evaluar(self, revision):
+        """True si la revisión sigue pendiente y no ha vencido el plazo de revisión."""
+        limite = revision.articulo.conferencia.limite_revision
+        return revision.estado == Revision.Estado.PENDIENTE and timezone.now() <= limite
+
+    def get_version_pdf(self, revision):
+        version = ultima_version(revision.articulo)
+        return version.numero if version else None
+
+    def get_url_pdf(self, revision):
+        """Enlace firmado de la versión vigente, o None si no hay PDF o Supabase falló."""
+        version = ultima_version(revision.articulo)
+        if version is None:
+            return None
+        return self.context.get("urls", {}).get(version.ruta_pdf)
+
+    def get_vence_en_segundos(self, revision):
+        return VIGENCIA_URL_FIRMADA_SEGUNDOS if self.get_url_pdf(revision) else None
+
+
+class RevisionDetalleSerializer(RevisionBandejaSerializer):
+    """
+    Una revisión abierta por el jurado (HU-27 y formulario de la HU-28).
+
+    Agrega a la fila de la bandeja:
+      - resumen y palabras_clave del artículo;
+      - rubrica: los criterios de la conferencia que el jurado debe calificar,
+        en su orden (HU-22.2);
+      - comentarios y calificaciones: lo que el jurado ya entregó (vacíos
+        mientras la revisión está PENDIENTE).
+    """
+
+    resumen = serializers.CharField(source="articulo.resumen", read_only=True)
+    palabras_clave = serializers.CharField(source="articulo.palabras_clave", read_only=True)
+    rubrica = serializers.SerializerMethodField()
+    calificaciones = serializers.SerializerMethodField()
+
+    class Meta(RevisionBandejaSerializer.Meta):
+        fields = RevisionBandejaSerializer.Meta.fields + [
+            "resumen", "palabras_clave", "rubrica", "comentarios", "calificaciones",
+        ]
+        read_only_fields = fields
+
+    def get_rubrica(self, revision):
+        return [
+            {
+                "id": criterio.id,
+                "nombre": criterio.nombre,
+                "descripcion": criterio.descripcion,
+                "puntaje_maximo": criterio.puntaje_maximo,
+            }
+            for criterio in revision.articulo.conferencia.criterios.all()
         ]
 
-    def _obtener_ultima_version(self, obj):
-        """
-        Obtiene la versión más reciente del PDF usando la relación precargada.
-
-        Como VersionArticulo está ordenada por "numero" ascendente (1, 2, 3...),
-        el último elemento de la lista en memoria es la versión vigente sin
-        ejecutar consultas SQL adicionales.
-        """
-        versiones = list(obj.articulo.versiones.all())
-        if not versiones:
-            return None
-        return versiones[-1]
-
-    def get_linea_tematica(self, obj):
-        """Devuelve el identificador y nombre de la línea temática del artículo."""
-        linea = obj.articulo.linea_tematica
-        return {
-            "id": linea.id,
-            "nombre": linea.nombre,
-        }
-
-    def get_puede_evaluar(self, obj):
-        """Indica si la revisión está pendiente y dentro de la fecha límite."""
-        limite = obj.articulo.conferencia.limite_revision
-        return obj.estado == Revision.Estado.PENDIENTE and timezone.now() <= limite
-
-    def get_version_pdf(self, obj):
-        """Devuelve el número de la última versión PDF del artículo, o None."""
-        ultima = self._obtener_ultima_version(obj)
-        return ultima.numero if ultima else None
-
-    def get_url_pdf(self, obj):
-        """
-        Genera la URL firmada temporal de Supabase Storage para la última versión PDF.
-        """
-        ultima = self._obtener_ultima_version(obj)
-        if not ultima:
-            return None
-        return crear_url_firmada_pdf(ultima.ruta_pdf)
+    def get_calificaciones(self, revision):
+        return [
+            {"criterio": c.criterio_id, "puntaje": c.puntaje}
+            for c in revision.calificaciones.all()
+        ]
