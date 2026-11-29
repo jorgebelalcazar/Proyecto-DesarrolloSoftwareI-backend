@@ -17,11 +17,12 @@ import logging
 
 from django.db import transaction
 from rest_framework import serializers
-
+from django.contrib.auth import get_user_model 
 from conferencias.models import Conferencia
 from core.models import LineaTematica
 from core.serializers import LineaTematicaSerializer
 from usuarios.models import Usuario
+from revisiones.models import Revision
 
 from .almacenamiento import VIGENCIA_URL_FIRMADA_SEGUNDOS, crear_url_firmada_pdf
 from .excepciones import PostulacionCerrada
@@ -33,6 +34,8 @@ from .models import (
     mensaje_plazo_vencido,
 )
 from .validadores_archivo import validar_pdf
+
+Usuario = get_user_model()
 
 logger = logging.getLogger(__name__)
 
@@ -521,3 +524,78 @@ class DeshabilitacionSerializer(serializers.ModelSerializer):
             "motivo_deshabilitacion", "fecha_deshabilitacion",
         ]
         read_only_fields = fields
+        
+class AsignarEvaluadoresSerializer(serializers.Serializer):
+    evaluadores = serializers.ListField(
+        child=serializers.IntegerField(min_value=1),
+        allow_empty=False,
+        help_text="Arreglo con exactamente 3 IDs de usuarios evaluadores.",
+    )
+
+    def validate_evaluadores(self, ids):
+        # 1. Exactamente 3 IDs
+        if len(ids) != 3:
+            raise serializers.ValidationError(
+                "Debes enviar un arreglo con exactamente 3 IDs de evaluadores."
+            )
+
+        # 2. Sin usuarios repetidos
+        if len(set(ids)) != 3:
+            raise serializers.ValidationError(
+                "Los 3 evaluadores deben ser usuarios distintos."
+            )
+
+        # 3. Que existan, estén activos y tengan el rol COMITE
+        usuarios = list(
+            Usuario.objects.filter(id__in=ids, activo=True).prefetch_related("roles")
+        )
+        if len(usuarios) != 3:
+            raise serializers.ValidationError(
+                "Uno o más evaluadores no existen o se encuentran desactivados."
+            )
+
+        for usuario in usuarios:
+            if not usuario.roles.filter(nombre="COMITE").exists():
+                raise serializers.ValidationError(
+                    f"El usuario '{usuario.correo}' no tiene el rol de Comité Científico."
+                )
+
+        self.context["usuarios_evaluadores"] = usuarios
+        return ids
+
+    def validate(self, attrs):
+        articulo = self.context.get("articulo")
+        usuarios = self.context.get("usuarios_evaluadores", [])
+        nuevos_ids = set(attrs["evaluadores"])
+
+        if articulo:
+            # 4. Evitar conflicto de interés con autor responsable y coautores
+            correos_autores = {articulo.autor_responsable.correo.lower()}
+            correos_coautores = {
+                c.lower()
+                for c in articulo.coautores.values_list("correo", flat=True)
+                if c
+            }
+            autores_totales = correos_autores | correos_coautores
+
+            for usuario in usuarios:
+                if (
+                    usuario.id == articulo.autor_responsable_id
+                    or usuario.correo.lower() in autores_totales
+                ):
+                    raise serializers.ValidationError(
+                        f"Conflicto de interés: '{usuario.correo}' es autor o coautor de este artículo."
+                    )
+            # 5. Asegurar evaluaciones ya registradas
+            revisiones_completadas = articulo.revisiones.filter(
+                estado=Revision.Estado.COMPLETADA
+            ).select_related("revisor")
+            
+            for revision in revisiones_completadas:
+                if revision.revisor_id not in nuevos_ids:
+                    raise serializers.ValidationError(
+                        f"No se puede remover al evaluador '{revision.revisor.correo}' "
+                        f"porque ya registró su evaluación para este artículo."
+                    )
+                    
+            return attrs

@@ -15,15 +15,19 @@ import logging
 
 from django.db import IntegrityError, transaction
 from django.db.models import Max
+from django.shortcuts import get_object_or_404
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
 from rest_framework.filters import SearchFilter
 from rest_framework.parsers import MultiPartParser
 from rest_framework.response import Response
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.views import APIView
 
 from core.paginacion import PaginacionEstandar
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
+from revisiones.models import Revision
 
 from .almacenamiento import eliminar_pdf_articulo, subir_pdf_articulo
 from .excepciones import (
@@ -33,8 +37,8 @@ from .excepciones import (
     VersionSimultanea,
 )
 from .filters import ArticuloCatalogoFilter, ArticuloFilter
-from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo
-from .permisos import EsAutorResponsable, PuedeVerArticulo
+from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo, HistorialEstado
+from .permisos import EsAutorResponsable, PuedeVerArticulo, IsComiteCientifico
 from .serializers import (
     ArticuloCatalogoSerializer,
     ArticuloDetalleSerializer,
@@ -48,6 +52,7 @@ from .serializers import (
     SubirVersionInicialSerializer,
     VersionArticuloSerializer,
     guardar_coautores,
+    AsignarEvaluadoresSerializer,
 )
 
 logger = logging.getLogger(__name__)
@@ -490,3 +495,109 @@ class DeshabilitarArticuloView(generics.GenericAPIView):
             raise DeshabilitacionNoPermitida(str(error)) from error
 
         return Response(DeshabilitacionSerializer(articulo).data)
+    
+class ArticuloEvaluadoresAPIView(APIView):
+    """
+    PUT /api/articulos/<int:pk>/evaluadores/
+    Asigna o modifica la terna de exactamente 3 jurados para un artículo (HU-26).
+    """
+    permission_classes = [IsAuthenticated, IsComiteCientifico]
+
+    def put(self, request, pk):
+        articulo = get_object_or_404(Articulo, pk=pk)
+
+        if articulo.estado == Articulo.Estado.DESHABILITADO or not articulo.habilitado:
+            return Response(
+                {"detail": "No se pueden asignar evaluadores a un artículo deshabilitado."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        serializer = AsignarEvaluadoresSerializer(
+            data=request.data,
+            context={"articulo": articulo},
+        )
+        serializer.is_valid(raise_exception=True)
+
+        mapa_usuarios = {
+            u.id: u for u in serializer.context["usuarios_evaluadores"]
+        }
+        evaluadores_ordenados = [
+            mapa_usuarios[uid] for uid in serializer.validated_data["evaluadores"]
+        ]
+
+        with transaction.atomic():
+            articulo_bloqueado = Articulo.objects.select_for_update().get(pk=articulo.pk)
+            if articulo_bloqueado.estado == Articulo.Estado.DESHABILITADO:
+                return Response(
+                    {"detail": "El artículo fue deshabilitado y no admite evaluadores."},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+
+            # Doble verificación bajo bloqueo de fila (evita condiciones de carrera)
+            ids_nuevos = set(serializer.validated_data["evaluadores"])
+            completadas_qs = Revision.objects.filter(
+                articulo=articulo_bloqueado,
+                estado=Revision.Estado.COMPLETADA,
+            ).select_related("revisor")
+
+            ids_ya_completados = set()
+            for revision in completadas_qs:
+                if revision.revisor_id not in ids_nuevos:
+                    return Response(
+                        {
+                            "detail": (
+                                f"No se puede modificar al jurado '{revision.revisor.correo}' "
+                                f"porque ya registró su evaluación."
+                            )
+                        },
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                ids_ya_completados.add(revision.revisor_id)
+
+            # Borrar solo las revisiones PENDIENTES; conservar intactas las COMPLETADAS
+            Revision.objects.filter(
+                articulo=articulo_bloqueado,
+                estado=Revision.Estado.PENDIENTE,
+            ).delete()
+
+            # Crear las nuevas asignaciones en estado PENDIENTE registrando quién asignó
+            Revision.objects.bulk_create([
+                Revision(
+                    articulo=articulo_bloqueado,
+                    revisor=evaluador,
+                    asignado_por=request.user,
+                    estado=Revision.Estado.PENDIENTE,
+                )
+                for evaluador in evaluadores_ordenados
+                if evaluador.id not in ids_ya_completados
+            ])
+
+            if articulo_bloqueado.estado == Articulo.Estado.POSTULADO:
+                estado_anterior = articulo_bloqueado.estado
+                articulo_bloqueado.estado = Articulo.Estado.EN_REVISION
+                articulo_bloqueado.save(update_fields=["estado"])
+
+                HistorialEstado.objects.create(
+                    articulo=articulo_bloqueado,
+                    usuario=request.user,
+                    estado_anterior=estado_anterior,
+                    estado_nuevo=Articulo.Estado.EN_REVISION,
+                    observacion="Terna de 3 evaluadores asignada por el Comité Científico.",
+                )
+
+        return Response(
+            {
+                "articulo_id": articulo_bloqueado.id,
+                "estado": articulo_bloqueado.estado,
+                "evaluadores": [
+                    {
+                        "id": u.id,
+                        "nombres": u.nombres,
+                        "apellidos": u.apellidos,
+                        "correo": u.correo,
+                    }
+                    for u in evaluadores_ordenados
+                ],
+            },
+            status=status.HTTP_200_OK,
+        )

@@ -11,6 +11,7 @@ from .views import (
     DeshabilitarArticuloView,
     MisArticulosView,
     SubirVersionInicialView,
+    ArticuloEvaluadoresAPIView
 )
 
 app_name = "articulos"
@@ -34,4 +35,7 @@ urlpatterns = [
 
     # PATCH /api/articulos/{id}/deshabilitar/   (HU-21) Retiro por el comité.
     path("<int:pk>/deshabilitar/", DeshabilitarArticuloView.as_view(), name="deshabilitar"),
+    
+    # PATCH /api/articulos/{id}/evaluadores/
+    path("<int:pk>/evaluadores/", ArticuloEvaluadoresAPIView.as_view(), name="articulo-asignar-evaluadores",),
 ]
