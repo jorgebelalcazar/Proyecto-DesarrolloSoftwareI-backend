@@ -46,15 +46,3 @@ class PuedeVerArticulo(BasePermission):
         if obtener_rol_activo(request) in (Rol.Nombre.ADMIN, Rol.Nombre.COMITE):
             return True
         return obj.autor_responsable_id == request.user.id
-    
-class IsComiteCientifico(BasePermission):
-    """
-    Permite el acceso únicamente si el usuario está autenticado
-    y su rol activo declarado en X-Rol-Activo es 'COMITE'.
-    """
-    message = "Solo los miembros del Comité Científico con rol activo pueden asignar evaluadores."
-
-    def has_permission(self, request, view):
-        if not request.user or not request.user.is_authenticated:
-            return False
-        return obtener_rol_activo(request) == "COMITE"
