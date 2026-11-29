@@ -1,0 +1,3 @@
+[33mbb1fd9a[m[33m ([m[1;32mCDR/HU-27-bandeja-revisiones[m[33m)[m feat(revisiones): bandeja de revisiones con metadatos y url firmada pdf (HU-27.1, HU-27.2)" -m "Completa HU-27.1 (endpoint GET /api/revisiones/mis-asignaciones/ filtrado por revisor_id y pruebas unitarias) y HU-27.2 (payload JSON con metadatos del articulo, fecha limite y URL firmada temporal de la ultima version PDF).
+[33m3b5e59f[m Merge pull request #25 from jorgebelalcazar/JIB/HU-20-21-editar-deshabilitar-articulo
+[33m6f1e487[m[33m ([m[1;31morigin/JIB/HU-20-21-editar-deshabilitar-articulo[m[33m)[m test(articulos): CP-16 edición del autor y bloqueos, CP-17 deshabilitación irreversible por el comité (HU-20, HU-21)

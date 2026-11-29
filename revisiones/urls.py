@@ -10,10 +10,14 @@ Cada historia agrega aquí su ruta, sin tocar config/urls.py:
 from django.urls import path
 
 from .views import AsignacionAutomaticaView
+from .views import MisAsignacionesRevisionView
 
 app_name = "revisiones"
 
 urlpatterns = [
     # POST /api/revisiones/asignar-automatico/   (HU-25)
     path("asignar-automatico/", AsignacionAutomaticaView.as_view(), name="asignar-automatico"),
+    
+    # GET /api/revisiones/mis-asignaciones/      (HU-27)
+    path("mis-asignaciones/", MisAsignacionesRevisionView.as_view(), name="mis-asignaciones"),
 ]

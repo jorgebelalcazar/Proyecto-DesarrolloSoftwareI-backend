@@ -10,9 +10,11 @@ from django.shortcuts import get_object_or_404
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from rest_framework import generics
 
 from articulos.models import Articulo
 from conferencias.models import Conferencia
+from core.paginacion import PaginacionEstandar
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
 
@@ -22,6 +24,8 @@ from .asignacion import (
     datos_asignacion_manual,
 )
 from .serializers import AsignacionManualSerializer
+from .models import Revision
+from .serializers import AsignacionRevisionSerializer
 
 
 class AsignacionAutomaticaView(APIView):
@@ -107,3 +111,31 @@ class JuradosArticuloView(APIView):
             pk, serializer.validated_data["evaluadores"], request.user
         )
         return Response(resultado, status=status.HTTP_200_OK)
+
+class MisAsignacionesRevisionView(generics.ListAPIView):
+    """
+    GET /api/revisiones/mis-asignaciones/   (HU-27.1 y HU-27.2)
+
+    Lista exclusivamente los artículos asignados para revisión al miembro del
+    Comité Científico autenticado:
+    - Exige rol activo COMITE mediante RequiereRolActivo (X-Rol-Activo: COMITE).
+    - Filtra estrictamente por revisor_id = request.user.id.
+    - Optimiza consultas con select_related y prefetch_related (<= 1.5s).
+    """
+
+    serializer_class = AsignacionRevisionSerializer
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+    pagination_class = PaginacionEstandar
+
+    def get_queryset(self):
+        return (
+            Revision.objects.filter(revisor_id=self.request.user.id)
+            .select_related(
+                "articulo",
+                "articulo__linea_tematica",
+                "articulo__conferencia",
+            )
+            .prefetch_related("articulo__versiones")
+            .order_by("-fecha_asignacion", "id")
+        )
