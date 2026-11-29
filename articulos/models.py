@@ -186,6 +186,29 @@ class Articulo(models.Model):
                 observacion=motivo,
             )
 
+    def cambiar_estado(self, nuevo_estado, usuario, observacion=""):
+        """
+        Cambia el estado del artículo y deja la fila en el historial.
+
+        La usan la asignación de jurados (HU-25 y HU-26: POSTULADO -> EN_REVISION)
+        y el veredicto (HU-29: EN_REVISION -> APROBADO o RECHAZADO). Así, todo
+        cambio de estado queda trazado de la misma forma.
+
+        Debe llamarse dentro de una transacción y con la fila del artículo
+        bloqueada (select_for_update): el cambio y su fila en el historial se
+        guardan juntos o no se guarda ninguno.
+        """
+        estado_anterior = self.estado
+        self.estado = nuevo_estado
+        self.save(update_fields=["estado"])
+
+        HistorialEstado.objects.create(
+            articulo=self,
+            usuario=usuario,
+            estado_anterior=estado_anterior,
+            estado_nuevo=nuevo_estado,
+            observacion=observacion,
+        )
 
 # ---------------------------------------------------------------------------
 # HISTORIAL DE ESTADOS DEL ARTÍCULO
