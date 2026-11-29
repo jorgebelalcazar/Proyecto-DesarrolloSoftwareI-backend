@@ -6,12 +6,16 @@ de negocio están en asignacion.py y reglas.py, para poder probarlas y
 reutilizarlas sin pasar por HTTP.
 """
 
+import logging
+
+from django.db.models import Case, IntegerField, Value, When
 from django.shortcuts import get_object_or_404
-from rest_framework import status
+from django_filters.rest_framework import DjangoFilterBackend
+from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework import generics
 
+from articulos.almacenamiento import crear_url_firmada_pdf, crear_urls_firmadas_pdf
 from articulos.models import Articulo
 from conferencias.models import Conferencia
 from core.paginacion import PaginacionEstandar
@@ -23,9 +27,16 @@ from .asignacion import (
     asignar_jurados_manualmente,
     datos_asignacion_manual,
 )
-from .serializers import AsignacionManualSerializer
+from .filters import RevisionFilter
 from .models import Revision
-from .serializers import AsignacionRevisionSerializer
+from .serializers import (
+    AsignacionManualSerializer,
+    RevisionBandejaSerializer,
+    RevisionDetalleSerializer,
+    ultima_version,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class AsignacionAutomaticaView(APIView):
@@ -112,30 +123,122 @@ class JuradosArticuloView(APIView):
         )
         return Response(resultado, status=status.HTTP_200_OK)
 
-class MisAsignacionesRevisionView(generics.ListAPIView):
-    """
-    GET /api/revisiones/mis-asignaciones/   (HU-27.1 y HU-27.2)
 
-    Lista exclusivamente los artículos asignados para revisión al miembro del
-    Comité Científico autenticado:
-    - Exige rol activo COMITE mediante RequiereRolActivo (X-Rol-Activo: COMITE).
-    - Filtra estrictamente por revisor_id = request.user.id.
-    - Optimiza consultas con select_related y prefetch_related (<= 1.5s).
+# ===========================================================================
+# HU-27: BANDEJA DEL JURADO
+# ===========================================================================
+class RevisionesDelJuradoMixin:
+    """
+    Lo que comparten la bandeja y el detalle de una revisión (HU-27).
+
+      - Solo el rol activo COMITE.
+      - Aislamiento (criterio 1): el queryset SOLO contiene las revisiones
+        del usuario del token. Una revisión de otro jurado no existe para él:
+        el detalle responde 404 y no revela que ese id exista.
+      - Los artículos deshabilitados (HU-21) no aparecen: ya no se evalúan.
+      - Una sola consulta trae artículo, línea temática y conferencia; las
+        versiones del PDF suman una más (sin importar cuántas filas haya).
     """
 
-    serializer_class = AsignacionRevisionSerializer
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
-    pagination_class = PaginacionEstandar
 
     def get_queryset(self):
         return (
-            Revision.objects.filter(revisor_id=self.request.user.id)
-            .select_related(
-                "articulo",
-                "articulo__linea_tematica",
-                "articulo__conferencia",
-            )
+            Revision.objects.filter(revisor=self.request.user)
+            .exclude(articulo__estado=Articulo.Estado.DESHABILITADO)
+            .select_related("articulo__linea_tematica", "articulo__conferencia")
             .prefetch_related("articulo__versiones")
-            .order_by("-fecha_asignacion", "id")
         )
+
+
+class MisAsignacionesView(RevisionesDelJuradoMixin, generics.ListAPIView):
+    """
+    GET /api/revisiones/mis-asignaciones/   (HU-27.1a y HU-27.1b)
+
+    Bandeja del jurado: los artículos que le asignaron para evaluar, con
+    título, línea temática, estado de su revisión, fecha límite y enlace
+    firmado del PDF vigente.
+
+    Filtros: ?estado=PENDIENTE o ?estado=COMPLETADA (pestañas de la bandeja).
+    Orden: primero las pendientes; luego, las más recientes.
+    Paginación estándar: ?page=2&page_size=20.
+
+    Todos los enlaces de la página se firman en UNA sola llamada a Supabase
+    (HU-24.1b): así se cumple el límite de 1,5 segundos (criterio 3). Si
+    Supabase no responde, la bandeja sale igual con "url_pdf": null.
+
+    Respuestas:
+      - 200 OK:           {"count", "next", "previous", "results": [...]}
+      - 400 Bad Request:  ?estado con un valor que no existe.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
+    """
+
+    serializer_class = RevisionBandejaSerializer
+    pagination_class = PaginacionEstandar
+    filter_backends = [DjangoFilterBackend]
+    filterset_class = RevisionFilter
+
+    def get_queryset(self):
+        # Pendientes primero (0), completadas después (1); dentro de cada
+        # grupo, la asignación más reciente arriba.
+        pendientes_primero = Case(
+            When(estado=Revision.Estado.PENDIENTE, then=Value(0)),
+            default=Value(1),
+            output_field=IntegerField(),
+        )
+        return super().get_queryset().order_by(pendientes_primero, "-fecha_asignacion", "-id")
+
+    def list(self, request, *args, **kwargs):
+        # Paso 1: filtrar y paginar (400 si ?estado no es válido).
+        pagina = self.paginate_queryset(self.filter_queryset(self.get_queryset()))
+
+        # Paso 2: firmar en UNA llamada los PDF vigentes de esta página.
+        rutas = [v.ruta_pdf for v in (ultima_version(r.articulo) for r in pagina) if v]
+        try:
+            urls = crear_urls_firmadas_pdf(rutas)
+        except Exception:
+            logger.exception("No se pudieron firmar los PDF de la bandeja del jurado %s.", request.user.id)
+            urls = {}
+
+        # Paso 3: responder con el formato de paginación estándar.
+        serializer = self.get_serializer(pagina, many=True, context={**self.get_serializer_context(), "urls": urls})
+        return self.get_paginated_response(serializer.data)
+
+
+class RevisionDetalleView(RevisionesDelJuradoMixin, generics.RetrieveAPIView):
+    """
+    GET /api/revisiones/{id}/   (HU-27 y formulario de la HU-28)
+
+    Una revisión del jurado del token: los datos de la bandeja, más el
+    resumen del artículo, la rúbrica que debe calificar y lo que ya entregó.
+
+    Respuestas:
+      - 200 OK:           la revisión.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
+      - 404 Not Found:    la revisión no existe o es de otro jurado (CP-23).
+    """
+
+    serializer_class = RevisionDetalleSerializer
+
+    def get_queryset(self):
+        return super().get_queryset().prefetch_related(
+            "articulo__conferencia__criterios", "calificaciones"
+        )
+
+    def retrieve(self, request, *args, **kwargs):
+        revision = self.get_object()
+
+        # El PDF vigente con su enlace firmado. Si Supabase falla, sale sin enlace.
+        version = ultima_version(revision.articulo)
+        urls = {}
+        if version:
+            try:
+                urls = {version.ruta_pdf: crear_url_firmada_pdf(version.ruta_pdf)}
+            except Exception:
+                logger.exception("No se pudo firmar el PDF de la revisión %s.", revision.id)
+
+        serializer = self.get_serializer(revision, context={**self.get_serializer_context(), "urls": urls})
+        return Response(serializer.data)
