@@ -1,5 +1,5 @@
 """
-Conexión con Supabase Storage para los PDF de los artículos (HU-16.1 y HU-19.1).
+Conexión con Supabase Storage para los PDF de los artículos (HU-16, HU-19 y HU-24).
 
 Los PDF se guardan en un bucket PRIVADO: nadie puede abrirlos con una URL
 pública. Django se conecta con la llave "service_role", que tiene permisos
@@ -84,3 +84,24 @@ def crear_url_firmada_pdf(ruta):
     """
     respuesta = _bucket().create_signed_url(ruta, VIGENCIA_URL_FIRMADA_SEGUNDOS)
     return respuesta["signedURL"]
+
+
+def crear_urls_firmadas_pdf(rutas):
+    """
+    Genera los enlaces temporales de VARIOS PDF en una sola llamada (HU-24.1b).
+
+    El historial de versiones necesita un enlace por versión. Pedirlos uno
+    por uno serían N viajes a Supabase; con create_signed_urls es UN solo
+    viaje, sin importar cuántas versiones tenga el artículo. Así la respuesta
+    cumple el límite de 1,5 segundos (HU-24, criterio 3).
+
+    Devuelve un diccionario {ruta: enlace}. Si Supabase no pudo firmar una
+    ruta (por ejemplo, porque el archivo ya no existe), su enlace es None.
+    """
+    if not rutas:
+        return {}
+    respuesta = _bucket().create_signed_urls(list(rutas), VIGENCIA_URL_FIRMADA_SEGUNDOS)
+    return {
+        item["path"]: None if item.get("error") else item["signedURL"]
+        for item in respuesta
+    }
