@@ -1,5 +1,5 @@
 """
-Asignación automática de 3 jurados por artículo (HU-25).
+Asignación de 3 jurados por artículo: automática (HU-25) y manual (HU-26).
 
 Se ejecuta cuando cierra la postulación de la edición vigente. Para cada
 artículo POSTULADO que tenga su PDF:
@@ -32,6 +32,8 @@ from articulos.models import Articulo, VersionArticulo
 from .excepciones import AsignacionNoDisponible
 from .models import Revision
 from .reglas import JURADOS_POR_ARTICULO, correos_en_conflicto, miembros_del_comite, tiene_conflicto
+from articulos.models import Articulo, HistorialEstado, VersionArticulo
+from .excepciones import AsignacionNoDisponible, JuradosInvalidos
 
 
 def validar_disponibilidad(conferencia):
@@ -182,4 +184,184 @@ def asignar_jurados_automaticamente(conferencia, asignado_por):
             }
             for j in jurados
         ],
+    }
+
+
+
+# ===========================================================================
+# HU-26: ASIGNACIÓN MANUAL DE LOS 3 JURADOS DE UN ARTÍCULO
+# ===========================================================================
+# Estados en los que el Comité puede elegir o cambiar los jurados:
+#   - POSTULADO:   la asignación automática no lo pudo completar (HU-25).
+#   - EN_REVISION: se reemplaza a un jurado que no puede evaluar.
+# Con el veredicto (APROBADO o RECHAZADO) o DESHABILITADO ya no se cambian.
+ESTADOS_ASIGNABLES = (Articulo.Estado.POSTULADO, Articulo.Estado.EN_REVISION)
+
+
+def nombre_de(usuario):
+    """Nombre completo de un usuario para las respuestas."""
+    return f"{usuario.nombres} {usuario.apellidos}".strip()
+
+
+def validar_articulo_asignable(articulo):
+    """
+    Revisa que el Comité pueda elegir los jurados de este artículo (400 si no).
+
+    Se aplica la misma ventana de la HU-25 (después del cierre de la
+    postulación y antes del límite de revisión): mientras la postulación
+    está abierta, el autor todavía puede reemplazar su PDF (HU-23).
+    """
+    validar_disponibilidad(articulo.conferencia)
+    if articulo.estado not in ESTADOS_ASIGNABLES:
+        raise AsignacionNoDisponible(
+            f"El artículo está {articulo.get_estado_display().upper()} y ya no admite "
+            f"cambios de jurados."
+        )
+
+
+def datos_asignacion_manual(articulo):
+    """
+    Jurados actuales y candidatos para el selector del Comité (HU-26.2a).
+
+    Cada candidato trae sus especialidades, si es especialista en la línea
+    del artículo y cuántas revisiones pendientes tiene. No aparecen quienes
+    tienen conflicto de interés con el artículo.
+    """
+    linea = articulo.linea_tematica_id
+    correos = correos_en_conflicto(articulo)
+    candidatos = (
+        miembros_del_comite()
+        .annotate(
+            pendientes=Count("revisiones", filter=Q(revisiones__estado=Revision.Estado.PENDIENTE))
+        )
+        .prefetch_related("especialidades")
+    )
+
+    return {
+        "articulo": {
+            "id": articulo.id,
+            "titulo": articulo.titulo,
+            "estado": articulo.estado,
+            "linea_tematica": articulo.linea_tematica.nombre,
+        },
+        "jurados_actuales": [
+            {
+                "id": r.revisor_id,
+                "nombre": nombre_de(r.revisor),
+                "correo": r.revisor.correo,
+                "estado_revision": r.estado,
+            }
+            for r in articulo.revisiones.select_related("revisor").order_by("id")
+        ],
+        "candidatos": [
+            {
+                "id": u.id,
+                "nombre": nombre_de(u),
+                "correo": u.correo,
+                "especialidades": [l.nombre for l in u.especialidades.all()],
+                "especialista": any(l.id == linea for l in u.especialidades.all()),
+                "revisiones_pendientes": u.pendientes,
+            }
+            for u in candidatos
+            if not tiene_conflicto(u, articulo, correos)
+        ],
+    }
+
+
+def asignar_jurados_manualmente(articulo_id, ids_jurados, asignado_por):
+    """
+    Deja exactamente los 3 jurados elegidos por el Comité para el artículo (HU-26).
+
+    Compara la terna nueva con la actual:
+      - los jurados que siguen, siguen (conservan su fecha de asignación);
+      - los que salen se retiran, solo si su revisión está PENDIENTE: a quien
+        ya entregó su evaluación no se le puede retirar (criterio 3);
+      - los que entran quedan con una revisión PENDIENTE.
+
+    Deja constancia en el historial del artículo: si estaba POSTULADO pasa a
+    EN_REVISION; si ya estaba en revisión, se registra quién sale y quién entra.
+
+    Todo ocurre con la fila del artículo bloqueada, para que dos miembros del
+    Comité no cambien la misma terna al mismo tiempo.
+    """
+    with transaction.atomic():
+        # Paso 1: bloquear el artículo y revisar que admita cambios (400).
+        articulo = (
+            Articulo.objects.select_for_update(of=("self",))
+            .select_related("conferencia", "autor_responsable", "linea_tematica")
+            .get(pk=articulo_id)
+        )
+        validar_articulo_asignable(articulo)
+
+        actuales = {r.revisor_id: r for r in articulo.revisiones.select_related("revisor")}
+        nuevos = set(ids_jurados)
+
+        # Paso 2: no se retira a quien ya entregó su evaluación (criterio 3).
+        retirados_con_evaluacion = [
+            r.revisor for rid, r in actuales.items() if rid not in nuevos and r.completada
+        ]
+        if retirados_con_evaluacion:
+            correos = ", ".join(u.correo for u in retirados_con_evaluacion)
+            raise JuradosInvalidos(
+                f"No se puede retirar a {correos}: ya registró su evaluación del artículo."
+            )
+
+        # Paso 3: los nuevos deben ser miembros activos del Comité. Quien ya es
+        # jurado del artículo se acepta aunque hoy esté desactivado, para no
+        # bloquear la terna por alguien que ya entregó su evaluación.
+        validos = {u.id: u for u in miembros_del_comite().filter(id__in=nuevos)}
+        validos.update({rid: r.revisor for rid, r in actuales.items() if rid in nuevos})
+        invalidos = sorted(nuevos - validos.keys())
+        if invalidos:
+            raise JuradosInvalidos(
+                f"Los usuarios {invalidos} no existen, están desactivados o no son "
+                f"miembros del Comité Científico."
+            )
+
+        # Paso 4: ningún jurado puede firmar el artículo (conflicto de interés).
+        correos = correos_en_conflicto(articulo)
+        en_conflicto = [u for u in validos.values() if tiene_conflicto(u, articulo, correos)]
+        if en_conflicto:
+            raise JuradosInvalidos(
+                f"Conflicto de interés: {', '.join(u.correo for u in en_conflicto)} "
+                f"es autor o coautor de este artículo."
+            )
+
+        # Paso 5: aplicar solo la diferencia entre la terna actual y la nueva.
+        salen = [actuales[rid].revisor for rid in actuales if rid not in nuevos]
+        entran = [validos[rid] for rid in ids_jurados if rid not in actuales]
+        Revision.objects.filter(
+            articulo=articulo, revisor__in=salen, estado=Revision.Estado.PENDIENTE
+        ).delete()
+        Revision.objects.bulk_create(
+            Revision(articulo=articulo, revisor=u, asignado_por=asignado_por) for u in entran
+        )
+
+        # Paso 6: constancia en el historial del artículo.
+        if articulo.estado == Articulo.Estado.POSTULADO:
+            articulo.cambiar_estado(
+                Articulo.Estado.EN_REVISION, asignado_por,
+                f"Asignación manual de {JURADOS_POR_ARTICULO} jurados (HU-26).",
+            )
+        elif salen or entran:
+            HistorialEstado.objects.create(
+                articulo=articulo,
+                usuario=asignado_por,
+                estado_anterior=articulo.estado,
+                estado_nuevo=articulo.estado,
+                observacion=(
+                    "Reasignación de jurados (HU-26). "
+                    f"Salen: {', '.join(u.correo for u in salen)}. "
+                    f"Entran: {', '.join(u.correo for u in entran)}."
+                ),
+            )
+
+    return {
+        "articulo": {"id": articulo.id, "titulo": articulo.titulo, "estado": articulo.estado},
+        "jurados": [
+            {"id": validos[rid].id, "nombre": nombre_de(validos[rid]), "correo": validos[rid].correo}
+            for rid in ids_jurados
+        ],
+        "entran": [{"id": u.id, "nombre": nombre_de(u)} for u in entran],
+        "salen": [{"id": u.id, "nombre": nombre_de(u)} for u in salen],
     }

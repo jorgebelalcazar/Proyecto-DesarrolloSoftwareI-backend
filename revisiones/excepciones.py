@@ -20,3 +20,17 @@ class AsignacionNoDisponible(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "La asignación automática de jurados no está disponible."
     default_code = "asignacion_no_disponible"
+
+
+class JuradosInvalidos(APIException):
+    """
+    Los jurados enviados para un artículo no cumplen las reglas. Responde 400 (HU-26).
+
+    Casos: un usuario no existe, está desactivado o no es del Comité; tiene
+    conflicto de interés con el artículo; o se intenta retirar a un jurado
+    que ya entregó su evaluación. La vista indica el mensaje de cada caso.
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "Los jurados enviados no son válidos para este artículo."
+    default_code = "jurados_invalidos"
