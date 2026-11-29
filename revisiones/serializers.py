@@ -166,3 +166,54 @@ class RevisionDetalleSerializer(RevisionBandejaSerializer):
             {"criterio": c.criterio_id, "puntaje": c.puntaje}
             for c in revision.calificaciones.all()
         ]
+
+
+class CalificacionItemSerializer(serializers.Serializer):
+    """Puntaje asignado a un criterio individual de la rúbrica (HU-28.2)."""
+
+    criterio = serializers.IntegerField(min_value=1)
+    puntaje = serializers.IntegerField(min_value=0)
+
+
+class RegistrarEvaluacionSerializer(serializers.Serializer):
+    """
+    Valida la forma del payload enviado por el jurado al evaluar (HU-28.2).
+
+    Entrada (JSON):
+    {
+        "calificaciones": [{"criterio": 1, "puntaje": 18}, ...],
+        "comentarios": "Retroalimentación detallada para el autor.",
+        "decision": "ACEPTADO"
+    }
+    """
+
+    calificaciones = serializers.ListField(
+        child=CalificacionItemSerializer(),
+        allow_empty=False,
+        error_messages={
+            "not_a_list": "Debe enviar una lista con las calificaciones de la rúbrica.",
+            "empty": "Debe calificar todos los criterios de la rúbrica.",
+        },
+    )
+    comentarios = serializers.CharField(
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "blank": "Los comentarios de retroalimentación son obligatorios.",
+            "required": "Los comentarios de retroalimentación son obligatorios.",
+        },
+    )
+    decision = serializers.ChoiceField(
+        choices=Revision.Decision.choices,
+        error_messages={
+            "invalid_choice": "La decisión debe ser ACEPTADO o RECHAZADO.",
+        },
+    )
+
+    def validate_calificaciones(self, items):
+        ids = [item["criterio"] for item in items]
+        if len(set(ids)) != len(ids):
+            raise serializers.ValidationError(
+                "No puede enviar criterios repetidos en la evaluación."
+            )
+        return items

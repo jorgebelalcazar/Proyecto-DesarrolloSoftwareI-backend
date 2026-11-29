@@ -35,6 +35,8 @@ from .serializers import (
     RevisionDetalleSerializer,
     ultima_version,
 )
+from .evaluacion import registrar_evaluacion
+from .serializers import RegistrarEvaluacionSerializer
 
 logger = logging.getLogger(__name__)
 
@@ -242,3 +244,30 @@ class RevisionDetalleView(RevisionesDelJuradoMixin, generics.RetrieveAPIView):
 
         serializer = self.get_serializer(revision, context={**self.get_serializer_context(), "urls": urls})
         return Response(serializer.data)
+
+
+class RegistrarEvaluacionView(APIView):
+    """
+    POST y PUT /api/revisiones/{id}/evaluar/   (HU-28.1, HU-28.2 y HU-28.3)
+
+    Registra la evaluación de un jurado sobre su revisión asignada:
+    - Valida rol activo COMITE (X-Rol-Activo: COMITE).
+    - Verifica titularidad (revisor_id == request.user.id) y plazo vigente.
+    - Guarda atómicamente los puntajes por criterio, comentarios y decisión,
+      marca la revisión como COMPLETADA y dispara el hook de veredicto (HU-29).
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def _procesar(self, request, pk):
+        serializer = RegistrarEvaluacionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        resultado = registrar_evaluacion(pk, request.user, serializer.validated_data)
+        return Response(resultado, status=status.HTTP_200_OK)
+
+    def post(self, request, pk):
+        return self._procesar(request, pk)
+
+    def put(self, request, pk):
+        return self._procesar(request, pk)
