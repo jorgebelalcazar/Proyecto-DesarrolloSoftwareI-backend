@@ -45,10 +45,13 @@ from .serializers import (
     DeshabilitacionSerializer,
     DeshabilitarArticuloSerializer,
     EditarArticuloSerializer,
+    HistorialVersionSerializer,
     SubirVersionInicialSerializer,
     VersionArticuloSerializer,
     guardar_coautores,
 )
+
+from .almacenamiento import crear_urls_firmadas_pdf, eliminar_pdf_articulo, subir_pdf_articulo
 
 logger = logging.getLogger(__name__)
 
@@ -253,11 +256,21 @@ class MisArticulosView(generics.ListAPIView):
         )
 
 
-class SubirVersionInicialView(generics.GenericAPIView):
+class VersionesArticuloView(generics.GenericAPIView):
     """
-    POST /api/articulos/{id}/versiones/   (HU-16 y HU-23)
+    GET y POST /api/articulos/{id}/versiones/   (HU-24, HU-16 y HU-23)
 
-    Sube el PDF del artículo a Supabase Storage y lo registra en
+    GET: historial de las versiones del PDF, de la más reciente a la más
+    antigua (HU-24). Cada versión trae su número, tipo, nombre del archivo,
+    peso, fecha de carga, si es la vigente y un enlace firmado y temporal
+    para descargarla. Todos los enlaces se firman en UNA sola llamada a
+    Supabase (criterio 3). Si Supabase no responde, el historial se entrega
+    igual con "url": null y el error queda en el log.
+
+    Quién puede consultar: los mismos que ven la ficha del artículo (HU-19):
+    el Comité, el Administrador y su autor responsable (criterio 1).
+
+    POST: sube el PDF del artículo a Supabase Storage y lo registra en
     VERSION_ARTICULO como una versión INICIAL:
       - la primera carga es la versión 1 (HU-16);
       - cada reemplazo antes del cierre es la versión siguiente: 2, 3...
@@ -265,19 +278,21 @@ class SubirVersionInicialView(generics.GenericAPIView):
 
     Entrada (multipart/form-data): un campo "archivo" con el PDF.
 
-    Quién puede usarlo: solo el autor responsable del artículo, con el rol
+    Quién puede subir: solo el autor responsable del artículo, con el rol
     activo AUTOR (HU-23, criterio 1).
 
     Respuestas:
+      - 200 OK:           GET: la lista de versiones (vacía si aún no tiene PDF).
       - 201 Created:      la versión registrada (sin la ruta privada del bucket).
       - 400 Bad Request:  el archivo no es un PDF válido, su MIME no es
                           application/pdf o pesa más de 10 MB (error en
                           "archivo"); o el artículo está deshabilitado, su
                           plazo venció u otra carga llegó al mismo tiempo ("detail").
       - 401 Unauthorized: no se envió un token válido.
-      - 403 Forbidden:    el rol activo no es AUTOR, o el artículo es de otro autor.
+      - 403 Forbidden:    el rol activo no puede hacer la operación, o el
+                          artículo es de otro autor.
       - 404 Not Found:    no existe un artículo con ese id.
-      - 503 Service Unavailable: Supabase Storage no respondió.
+      - 503 Service Unavailable: POST: Supabase Storage no respondió.
     """
 
     # select_related trae la conferencia en la misma consulta: se usa para
@@ -285,13 +300,48 @@ class SubirVersionInicialView(generics.GenericAPIView):
     queryset = Articulo.objects.select_related("conferencia")
     serializer_class = SubirVersionInicialSerializer
 
-    # Los mismos permisos de los coautores (HU-15): rol activo AUTOR y, con el
-    # artículo ya encontrado, que sea su autor responsable.
-    permission_classes = [RequiereRolActivo, EsAutorResponsable]
-    roles_permitidos = [Rol.Nombre.AUTOR]
-
-    # Solo se reciben formularios con archivos (multipart/form-data).
+    # Solo se reciben formularios con archivos (multipart/form-data). El GET
+    # no envía cuerpo, así que no le afecta.
     parser_classes = [MultiPartParser]
+
+    @property
+    def roles_permitidos(self):
+        """Consultar: Autor, Comité y Admin (HU-24). Subir: solo el Autor (HU-23)."""
+        if self.request.method == "POST":
+            return [Rol.Nombre.AUTOR]
+        return [Rol.Nombre.AUTOR, Rol.Nombre.COMITE, Rol.Nombre.ADMIN]
+
+    def get_permissions(self):
+        """
+        Primero el rol activo; luego, con el artículo encontrado:
+          - consultar: PuedeVerArticulo, la misma regla de la ficha (HU-19):
+            con rol AUTOR, solo su autor responsable;
+          - subir: EsAutorResponsable, la misma regla de los coautores (HU-15).
+        """
+        if self.request.method == "POST":
+            return [RequiereRolActivo(), EsAutorResponsable()]
+        return [RequiereRolActivo(), PuedeVerArticulo()]
+
+    def get(self, request, pk):
+        # Paso 1: buscar el artículo y revisar los permisos (404 o 403).
+        articulo = self.get_object()
+
+        # Paso 2: versiones de la más reciente a la más antigua (criterio 2).
+        versiones = list(articulo.versiones.order_by("-numero"))
+
+        # Paso 3: firmar todos los enlaces en UNA llamada (criterio 3). Si
+        # Supabase falla, el historial sale igual, sin enlaces.
+        try:
+            urls = crear_urls_firmadas_pdf([v.ruta_pdf for v in versiones])
+        except Exception:
+            logger.exception("No se pudieron firmar los PDF del artículo %s.", articulo.id)
+            urls = {}
+
+        contexto = {
+            "urls": urls,
+            "numero_vigente": versiones[0].numero if versiones else None,
+        }
+        return Response(HistorialVersionSerializer(versiones, many=True, context=contexto).data)
 
     def post(self, request, pk):
         # Paso 1: buscar el artículo y revisar los permisos (404 o 403).

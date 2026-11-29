@@ -380,6 +380,36 @@ class VersionArticuloSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = fields
 
+class HistorialVersionSerializer(VersionArticuloSerializer):
+    """
+    Una fila del historial de versiones del PDF (HU-24.1a).
+
+    Agrega a los datos de la versión (HU-16 y HU-23):
+      - vigente: True solo en la versión más reciente, la que evalúan los jurados;
+      - url: enlace firmado y temporal para descargarla, o null si Supabase
+        no respondió;
+      - vence_en_segundos: cuánto dura el enlace.
+
+    Los enlaces llegan ya firmados en el contexto ("urls"), todos en una sola
+    llamada a Supabase: el serializador no se conecta con Supabase.
+    """
+
+    vigente = serializers.SerializerMethodField()
+    url = serializers.SerializerMethodField()
+    vence_en_segundos = serializers.SerializerMethodField()
+
+    class Meta(VersionArticuloSerializer.Meta):
+        fields = VersionArticuloSerializer.Meta.fields + ["vigente", "url", "vence_en_segundos"]
+        read_only_fields = fields
+
+    def get_vigente(self, version):
+        return version.numero == self.context.get("numero_vigente")
+
+    def get_url(self, version):
+        return self.context.get("urls", {}).get(version.ruta_pdf)
+
+    def get_vence_en_segundos(self, version):
+        return VIGENCIA_URL_FIRMADA_SEGUNDOS if self.get_url(version) else None
 
 # ===========================================================================
 # HU-19: DETALLE DEL ARTÍCULO

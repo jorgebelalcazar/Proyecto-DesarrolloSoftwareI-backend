@@ -12,7 +12,7 @@ from .views import (
     CoautoresArticuloView,
     DeshabilitarArticuloView,
     MisArticulosView,
-    SubirVersionInicialView,
+    VersionesArticuloView,
 )
 
 app_name = "articulos"
@@ -31,8 +31,9 @@ urlpatterns = [
     # GET y PUT /api/articulos/{id}/coautores/   (HU-15) Coautores del artículo.
     path("<int:pk>/coautores/", CoautoresArticuloView.as_view(), name="coautores"),
 
-    # POST /api/articulos/{id}/versiones/   (HU-16 y HU-23) PDF inicial y sus reemplazos.
-    path("<int:pk>/versiones/", SubirVersionInicialView.as_view(), name="versiones"),
+    # GET y POST /api/articulos/{id}/versiones/   (HU-24, HU-16 y HU-23)
+    # Historial de versiones del PDF; carga del PDF inicial y sus reemplazos.
+    path("<int:pk>/versiones/", VersionesArticuloView.as_view(), name="versiones"),
 
     # PATCH /api/articulos/{id}/deshabilitar/   (HU-21) Retiro por el comité.
     path("<int:pk>/deshabilitar/", DeshabilitarArticuloView.as_view(), name="deshabilitar"),
