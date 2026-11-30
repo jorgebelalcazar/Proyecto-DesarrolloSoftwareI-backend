@@ -1,25 +1,29 @@
 """
-Registro de evaluación del jurado (HU-28.1, HU-28.2 y HU-28.3).
+Registro de la evaluación del jurado (HU-28).
 
-Flujo transaccional al evaluar una revisión asignada:
-1. Verifica que la revisión exista (404), que pertenezca al jurado
-   autenticado (403), que siga PENDIENTE y que el plazo de revisión de la
-   conferencia no haya vencido (400) (HU-28.1).
-2. Valida que lleguen todos los criterios de la rúbrica de esa edición con
-   puntajes enteros entre 0 y el puntaje_maximo de cada criterio, y guarda
-   las filas en "calificacion" de forma atómica (HU-28.2).
-3. Marca la revisión como COMPLETADA con su decisión, comentarios y
-   fecha_entrega actual, e invoca el Hook de consolidación de veredicto
-   para la HU-29 (HU-28.3).
+Cuando el jurado envía su evaluación, en una sola transacción:
+  1. Se busca la revisión SOLO entre las del jurado del token: la de otro
+     jurado responde 404, igual que en la bandeja (HU-27).
+  2. Se bloquea la fila del ARTÍCULO (select_for_update). Así, si dos
+     jurados del mismo artículo entregan al mismo tiempo, el segundo espera
+     a que el primero termine y, al contar, ve su evaluación. Sin este
+     bloqueo, ninguno de los dos vería las 3 completas y el veredicto de la
+     HU-29 nunca se dispararía.
+  3. Se revisa que la revisión siga PENDIENTE, que el artículo esté
+     EN_REVISION y que no haya vencido el plazo de revisión (400).
+  4. Se valida la rúbrica: todos los criterios de la conferencia, ninguno
+     ajeno y cada puntaje entre 0 y su máximo (400). Si algo falla, no se
+     guarda nada.
+  5. Se guardan las calificaciones, la revisión pasa a COMPLETADA con su
+     decisión, comentarios y fecha de entrega, y se llama al punto de
+     conexión con la HU-29 (verificar_consolidacion_veredicto).
 """
 
 from django.db import transaction
-from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import NotFound
 
 from articulos.models import Articulo
-from conferencias.models import CriterioEvaluacion
 
 from .excepciones import EvaluacionInvalida, EvaluacionNoDisponible
 from .models import Calificacion, Revision
@@ -28,62 +32,93 @@ from .reglas import JURADOS_POR_ARTICULO
 
 def verificar_consolidacion_veredicto(articulo, usuario):
     """
-    Hook de verificación de consolidación de veredicto (HU-28.3 -> HU-29).
+    Punto de conexión con el veredicto automático (HU-28.1c -> HU-29).
 
-    Se invoca cada vez que un jurado completa su evaluación. Comprueba cuántas
-    de las 3 revisiones requeridas ya están COMPLETADAS para que la lógica de
-    la HU-29 consolide el veredicto automático cuando se completen las 3.
+    Se llama dentro de la transacción de la evaluación, con la fila del
+    artículo bloqueada: el conteo de revisiones completadas es exacto aunque
+    varios jurados entreguen a la vez.
+
+    La HU-29 agrega aquí el cálculo del veredicto por mayoría (2 de 3) y el
+    cambio de estado del artículo cuando "listo_para_veredicto" es True.
     """
     completadas = articulo.revisiones.filter(estado=Revision.Estado.COMPLETADA).count()
-    listo = completadas >= JURADOS_POR_ARTICULO
-
-   
     return {
-        "listo_para_veredicto": listo,
+        "listo_para_veredicto": completadas >= JURADOS_POR_ARTICULO,
         "evaluaciones_completadas": completadas,
         "evaluaciones_requeridas": JURADOS_POR_ARTICULO,
     }
 
 
-def registrar_evaluacion(revision_id, usuario, datos):
+def validar_rubrica(criterios, calificaciones):
     """
-    Registra atómicamente las calificaciones de la rúbrica y cierra la revisión.
+    Revisa que las calificaciones cubran exactamente la rúbrica (HU-28.1b, 400 si no).
 
-    "datos" ya pasó por RegistrarEvaluacionSerializer y contiene:
-    - "calificaciones": lista de {"criterio": <id>, "puntaje": <int>}
-    - "comentarios": texto no vacío
-    - "decision": "ACEPTADO" o "RECHAZADO"
+    "criterios" son los de la conferencia; "calificaciones" llegan del
+    serializador como [{"criterio": id, "puntaje": n}, ...], sin repetidos.
+    Devuelve {id_criterio: puntaje} para guardar.
     """
-    # Paso 1 (HU-28.1): 404 si la revisión no existe.
-    get_object_or_404(Revision, pk=revision_id)
-
-    with transaction.atomic():
-        
-        revision = (
-            Revision.objects.select_for_update(of=("self",))
-            .select_related("articulo", "articulo__conferencia", "revisor")
-            .get(pk=revision_id)
+    if not criterios:
+        raise EvaluacionInvalida(
+            "La conferencia no tiene criterios de evaluación configurados en su rúbrica."
         )
 
-        
-        if revision.revisor_id != usuario.id:
-            raise PermissionDenied(
-                "Solo el jurado asignado a esta revisión puede registrar su evaluación."
-            )
+    esperados = {c.id: c for c in criterios}
+    recibidos = {item["criterio"]: item["puntaje"] for item in calificaciones}
 
-        
-        if revision.estado == Revision.Estado.COMPLETADA:
-            raise EvaluacionNoDisponible(
-                "Esta revisión ya fue completada y no admite modificaciones."
-            )
+    ajenos = sorted(recibidos.keys() - esperados.keys())
+    if ajenos:
+        raise EvaluacionInvalida(
+            f"Los criterios {ajenos} no pertenecen a la rúbrica de esta conferencia."
+        )
 
-        articulo = revision.articulo
+    faltantes = sorted(esperados.keys() - recibidos.keys())
+    if faltantes:
+        nombres = ", ".join(esperados[c].nombre for c in faltantes)
+        raise EvaluacionInvalida(f"Faltan criterios de la rúbrica por calificar: {nombres}.")
+
+    for criterio_id, puntaje in recibidos.items():
+        criterio = esperados[criterio_id]
+        if puntaje > criterio.puntaje_maximo:
+            raise EvaluacionInvalida(
+                f"El puntaje de «{criterio.nombre}» debe estar entre 0 y {criterio.puntaje_maximo}."
+            )
+    return recibidos
+
+
+def registrar_evaluacion(revision_id, usuario, datos):
+    """
+    Registra la evaluación del jurado y cierra su revisión (HU-28).
+
+    "datos" ya pasó por RegistrarEvaluacionSerializer:
+      - "calificaciones": [{"criterio": <id>, "puntaje": <int >= 0>}, ...]
+      - "comentarios":    texto no vacío
+      - "decision":       "ACEPTADO" o "RECHAZADO"
+    """
+    # Paso 1: la revisión debe ser del jurado del token (404 si no).
+    articulo_id = (
+        Revision.objects.filter(pk=revision_id, revisor=usuario)
+        .values_list("articulo_id", flat=True)
+        .first()
+    )
+    if articulo_id is None:
+        raise NotFound("No tiene una revisión asignada con ese id.")
+
+    with transaction.atomic():
+        # Paso 2: bloquear el artículo; luego, la revisión.
+        articulo = (
+            Articulo.objects.select_for_update(of=("self",))
+            .select_related("conferencia")
+            .get(pk=articulo_id)
+        )
+        revision = Revision.objects.select_for_update().get(pk=revision_id)
+
+        # Paso 3: estado de la revisión, del artículo y plazo (400).
+        if revision.completada:
+            raise EvaluacionNoDisponible("Esta revisión ya fue completada y no admite cambios.")
         if articulo.estado != Articulo.Estado.EN_REVISION:
             raise EvaluacionNoDisponible(
                 f"El artículo está {articulo.get_estado_display().upper()} y no admite evaluaciones."
             )
-
-        
         conferencia = articulo.conferencia
         if timezone.now() > conferencia.limite_revision:
             limite = timezone.localtime(conferencia.limite_revision)
@@ -92,84 +127,40 @@ def registrar_evaluacion(revision_id, usuario, datos):
                 f"{limite:%d/%m/%Y} a las {limite:%H:%M}."
             )
 
-        
-        criterios = list(
-            CriterioEvaluacion.objects.filter(conferencia=conferencia).order_by("id")
+        # Paso 4: la rúbrica completa, en su orden (400 si no cumple).
+        criterios = list(conferencia.criterios.order_by("id"))
+        puntajes = validar_rubrica(criterios, datos["calificaciones"])
+
+        # Paso 5: guardar las calificaciones y cerrar la revisión.
+        Calificacion.objects.bulk_create(
+            Calificacion(revision=revision, criterio=c, puntaje=puntajes[c.id]) for c in criterios
         )
-        if not criterios:
-            raise EvaluacionInvalida(
-                "La conferencia no tiene criterios de evaluación configurados en su rúbrica."
-            )
-
-        esperados = {c.id: c for c in criterios}
-        recibidos = {item["criterio"]: item["puntaje"] for item in datos["calificaciones"]}
-
-        no_pertenecen = sorted(recibidos.keys() - esperados.keys())
-        if no_pertenecen:
-            raise EvaluacionInvalida(
-                f"Los criterios {no_pertenecen} no pertenecen a la rúbrica de esta conferencia."
-            )
-
-        faltantes = sorted(esperados.keys() - recibidos.keys())
-        if faltantes:
-            raise EvaluacionInvalida(
-                f"Faltan criterios obligatorios de la rúbrica por calificar: {faltantes}."
-            )
-
-        for criterio_id, puntaje in recibidos.items():
-            criterio = esperados[criterio_id]
-            if puntaje < 0 or puntaje > criterio.puntaje_maximo:
-                raise EvaluacionInvalida(
-                    f"El puntaje para «{criterio.nombre}» debe estar entre 0 y "
-                    f"{criterio.puntaje_maximo}."
-                )
-
-        
-        calificaciones_creadas = Calificacion.objects.bulk_create(
-            Calificacion(
-                revision=revision,
-                criterio=esperados[item["criterio"]],
-                puntaje=item["puntaje"],
-            )
-            for item in datos["calificaciones"]
-        )
-
-        
-        ahora = timezone.now()
         revision.estado = Revision.Estado.COMPLETADA
         revision.decision = datos["decision"]
-        revision.comentarios = datos["comentarios"].strip()
-        revision.fecha_entrega = ahora
-        revision.save(
-            update_fields=["estado", "decision", "comentarios", "fecha_entrega"]
-        )
+        revision.comentarios = datos["comentarios"]
+        revision.fecha_entrega = timezone.now()
+        revision.save(update_fields=["estado", "decision", "comentarios", "fecha_entrega"])
 
-        
-        estado_veredicto = verificar_consolidacion_veredicto(articulo, usuario)
-
-    puntaje_total = sum(c.puntaje for c in calificaciones_creadas)
-    puntaje_maximo_total = sum(c.puntaje_maximo for c in criterios)
+        # Paso 6: punto de conexión con el veredicto (HU-29).
+        veredicto = verificar_consolidacion_veredicto(articulo, usuario)
 
     return {
         "id": revision.id,
-        "articulo": {
-            "id": articulo.id,
-            "titulo": articulo.titulo,
-        },
+        "articulo": {"id": articulo.id, "titulo": articulo.titulo},
         "estado": revision.estado,
         "decision": revision.decision,
         "comentarios": revision.comentarios,
-        "fecha_entrega": revision.fecha_entrega,
-        "puntaje_total": puntaje_total,
-        "puntaje_maximo_total": puntaje_maximo_total,
+        "fecha_entrega": timezone.localtime(revision.fecha_entrega),
+        "puntaje_total": sum(puntajes.values()),
+        "puntaje_maximo_total": sum(c.puntaje_maximo for c in criterios),
         "calificaciones": [
             {
-                "criterio_id": c.criterio.id,
-                "nombre": c.criterio.nombre,
-                "puntaje": c.puntaje,
-                "puntaje_maximo": c.criterio.puntaje_maximo,
+                "criterio_id": c.id,
+                "nombre": c.nombre,
+                "puntaje": puntajes[c.id],
+                "puntaje_maximo": c.puntaje_maximo,
             }
-            for c in calificaciones_creadas
+            for c in criterios
         ],
-        "veredicto": estado_veredicto,
+        "veredicto": veredicto,
     }
