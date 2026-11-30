@@ -27,7 +27,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
-from articulos.models import Articulo
+from articulos.models import Articulo, HistorialEstado
 from conferencias.models import Conferencia, CriterioEvaluacion
 from core.models import LineaTematica
 from usuarios.models import Rol
@@ -130,6 +130,29 @@ class RegistrarEvaluacionTests(APITestCase):
 
         self.assertEqual(veredicto["evaluaciones_completadas"], 3)
         self.assertTrue(veredicto["listo_para_veredicto"])
+        self.articulo.refresh_from_db()
+        self.assertEqual(self.articulo.estado, Articulo.Estado.APROBADO)
+        self.assertEqual(HistorialEstado.objects.filter(articulo=self.articulo).count(), 1)
+
+    def test_el_tercer_voto_consolida_mayoria_mixta_y_registra_traza(self):
+        """El endpoint aplica 2 de 3 al guardar la última evaluación."""
+        decisiones = [
+            (self.revision_1, self.jurado_1, "ACEPTADO"),
+            (self.revision_2, self.jurado_2, "RECHAZADO"),
+            (self.revision_3, self.jurado_3, "ACEPTADO"),
+        ]
+        respuesta = None
+        for revision, jurado, decision in decisiones:
+            self.client.force_authenticate(user=jurado)
+            respuesta = self.evaluar(revision, **self.datos(decision=decision))
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        self.assertEqual(respuesta.data["veredicto"]["veredicto"], Articulo.Estado.APROBADO)
+        self.articulo.refresh_from_db()
+        self.assertEqual(self.articulo.estado, Articulo.Estado.APROBADO)
+        historial = HistorialEstado.objects.get(articulo=self.articulo)
+        self.assertEqual(historial.estado_anterior, Articulo.Estado.EN_REVISION)
+        self.assertEqual(historial.estado_nuevo, Articulo.Estado.APROBADO)
 
     def test_los_comentarios_se_guardan_sin_espacios_sobrantes(self):
         self.evaluar(**self.datos(comentarios="   Buen trabajo.   "))

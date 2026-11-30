@@ -268,7 +268,8 @@ class RegistrarEvaluacionView(APIView):
 
     Respuestas:
       - 200 OK:           la revisión COMPLETADA, con sus puntajes, el total y
-                          el estado del conteo para el veredicto.
+                          el conteo del veredicto; al completarse las tres
+                          revisiones, incluye el veredicto y estado final.
       - 400 Bad Request:  datos con formato inválido (error en el campo); o
                           la rúbrica incompleta, un criterio ajeno, un puntaje
                           mayor al máximo, la revisión ya completada, el

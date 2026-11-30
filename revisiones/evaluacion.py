@@ -41,12 +41,50 @@ def verificar_consolidacion_veredicto(articulo, usuario):
     La HU-29 agrega aquí el cálculo del veredicto por mayoría (2 de 3) y el
     cambio de estado del artículo cuando "listo_para_veredicto" es True.
     """
-    completadas = articulo.revisiones.filter(estado=Revision.Estado.COMPLETADA).count()
-    return {
-        "listo_para_veredicto": completadas >= JURADOS_POR_ARTICULO,
-        "evaluaciones_completadas": completadas,
-        "evaluaciones_requeridas": JURADOS_POR_ARTICULO,
-    }
+    # La fila del artículo es el cerrojo común de las entregas simultáneas.
+    # Se vuelve a consultar dentro de la transacción para usar el estado más reciente.
+    with transaction.atomic():
+        articulo = Articulo.objects.select_for_update().get(pk=articulo.pk)
+        revisiones = list(
+            Revision.objects.filter(
+                articulo=articulo, estado=Revision.Estado.COMPLETADA
+            ).select_related("revisor").order_by("id")
+        )
+        # La restricción única del modelo ya impide duplicar jurados. Esta
+        # validación también protege el cálculo si los datos se importaron.
+        revisores = {revision.revisor_id for revision in revisiones}
+        cantidad = len(revisiones)
+        listo = cantidad == JURADOS_POR_ARTICULO and len(revisores) == JURADOS_POR_ARTICULO
+        resultado = {
+            "listo_para_veredicto": listo,
+            "evaluaciones_completadas": cantidad,
+            "evaluaciones_requeridas": JURADOS_POR_ARTICULO,
+            "veredicto": None,
+            "estado_articulo": articulo.estado,
+        }
+
+        if not listo:
+            return resultado
+
+        aceptaciones = sum(
+            revision.decision == Revision.Decision.ACEPTADO for revision in revisiones
+        )
+        estado_nuevo = (
+            Articulo.Estado.APROBADO
+            if aceptaciones >= 2
+            else Articulo.Estado.RECHAZADO
+        )
+        resultado["veredicto"] = estado_nuevo
+
+        if articulo.estado == Articulo.Estado.EN_REVISION:
+            articulo.cambiar_estado(
+                estado_nuevo,
+                usuario,
+                observacion=f"Veredicto automático por mayoría (2 de 3): {estado_nuevo}.",
+            )
+
+        resultado["estado_articulo"] = articulo.estado
+        return resultado
 
 
 def validar_rubrica(criterios, calificaciones):
