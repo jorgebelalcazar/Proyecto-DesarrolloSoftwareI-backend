@@ -22,6 +22,7 @@ from conferencias.models import Conferencia
 from core.models import LineaTematica
 from core.serializers import LineaTematicaSerializer
 from usuarios.models import Usuario
+from revisiones.models import Revision
 
 from .almacenamiento import VIGENCIA_URL_FIRMADA_SEGUNDOS, crear_url_firmada_pdf
 from .excepciones import PostulacionCerrada
@@ -425,6 +426,8 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
       - coautores: los firmantes en su orden de firma (HU-15);
       - pdf: la versión más reciente del PDF, con un enlace firmado y
         temporal para abrirlo (criterio 2), o null si aún no tiene PDF.
+      - retroalimentacion: el veredicto, las decisiones, comentarios,
+        fechas y puntajes de las tres evaluaciones, una vez dictaminado (HU-29).
 
     Formato de "pdf" (la versión de la HU-16 más su enlace):
       {"id": 3, "articulo": 7, "tipo": "INICIAL", "tipo_nombre": "Inicial",
@@ -437,12 +440,46 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
 
     coautores = CoautorSerializer(many=True, read_only=True)
     pdf = serializers.SerializerMethodField()
+    retroalimentacion = serializers.SerializerMethodField()
 
     class Meta(ArticuloCatalogoSerializer.Meta):
         fields = ArticuloCatalogoSerializer.Meta.fields + [
-            "resumen", "palabras_clave", "coautores", "pdf",
+            "resumen", "palabras_clave", "coautores", "pdf", "retroalimentacion",
         ]
         read_only_fields = fields
+
+    def get_retroalimentacion(self, articulo):
+        """Entrega las tres evaluaciones finalizadas después del veredicto."""
+        if articulo.estado not in (Articulo.Estado.APROBADO, Articulo.Estado.RECHAZADO):
+            return None
+
+        revisiones = [
+            revision
+            for revision in articulo.revisiones.all()
+            if revision.estado == Revision.Estado.COMPLETADA
+        ]
+        if len(revisiones) != 3 or len({r.revisor_id for r in revisiones}) != 3:
+            return None
+
+        return {
+            "veredicto": articulo.estado,
+            "evaluaciones": [
+                {
+                    "decision": revision.decision,
+                    "comentarios": revision.comentarios,
+                    "fecha_entrega": revision.fecha_entrega,
+                    "calificaciones": [
+                        {
+                            "criterio": calificacion.criterio.nombre,
+                            "puntaje": calificacion.puntaje,
+                            "puntaje_maximo": calificacion.criterio.puntaje_maximo,
+                        }
+                        for calificacion in revision.calificaciones.all()
+                    ],
+                }
+                for revision in revisiones
+            ],
+        }
 
     def get_pdf(self, articulo):
         """

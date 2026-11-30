@@ -460,7 +460,7 @@ class ArticuloDetalleView(generics.RetrieveUpdateAPIView):
     # suman una consulta cada uno, sin importar cuántos haya.
     queryset = Articulo.objects.select_related(
         "linea_tematica", "autor_responsable", "conferencia"
-    )
+    ).prefetch_related("revisiones__calificaciones__criterio")
 
     # Primero el rol activo (antes de buscar el artículo); luego, con el
     # artículo encontrado, si ese rol puede verlo. Con rol AUTOR,
