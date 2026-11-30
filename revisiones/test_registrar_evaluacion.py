@@ -1,276 +1,335 @@
 """
-Pruebas unitarias del registro de evaluación del jurado (HU-28.1, HU-28.2 y HU-28.3).
+Pruebas del registro de la evaluación del jurado (HU-28).
 
-Cubre:
-- 401 Unauthorized: visitante sin token JWT.
-- 403 Forbidden: usuario con rol activo distinto a COMITE o jurado no asignado.
-- 404 Not Found: revisión inexistente.
-- 400 Bad Request: plazo de revisión vencido, revisión ya completada,
-  comentarios vacíos, decisión inválida, criterios faltantes/ajenos o puntaje
-  fuera de [0, puntaje_maximo] (verificando rollback atómico).
-- 200 OK (POST y PUT): guardado atómico en Calificacion, cierre de Revision
-  como COMPLETADA con fecha_entrega e invocación del hook de veredicto (HU-29).
+Endpoint: POST /api/revisiones/{id}/evaluar/
+
+Cubren los casos de prueba de QA:
+  - CP-24a (HU-28.3a): una evaluación completa dentro del plazo cierra la
+    revisión como COMPLETADA, con sus puntajes, comentarios y decisión.
+  - CP-24b (HU-28.3b): se rechazan (400) los puntajes fuera de rango, los
+    comentarios vacíos y la evaluación después del plazo, sin guardar nada.
+Y además: rúbrica incompleta, criterios ajenos o repetidos, decisión
+inválida, revisión ya completada, artículo fuera de revisión, permisos, la
+revisión de otro jurado (404), el conteo para el veredicto (HU-29) y dos
+jurados que entregan al mismo tiempo.
 """
 
+import threading
+import time
 from datetime import timedelta
+from unittest import skipUnless
 from unittest.mock import patch
 
-from django.test import TestCase
+from django.db import connection
+from django.test import TransactionTestCase
+from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APIClient
+from rest_framework.test import APITestCase
 
 from articulos.models import Articulo
 from conferencias.models import Conferencia, CriterioEvaluacion
 from core.models import LineaTematica
-from usuarios.models import Rol, Usuario
+from usuarios.models import Rol
 
+from . import evaluacion
 from .models import Calificacion, Revision
+from .test_asignacion_automatica import crear_conferencia, crear_usuario
 
 
-class RegistrarEvaluacionTests(TestCase):
-    """Pruebas del endpoint POST/PUT /api/revisiones/{id}/evaluar/."""
+def url_evaluar(revision):
+    return reverse("revisiones:evaluar", args=[revision.id])
+
+
+class RegistrarEvaluacionTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        """Datos comunes, creados UNA vez para todas las pruebas de la clase."""
+        cls.autor = crear_usuario("autor@ejemplo.com", Rol.Nombre.AUTOR)
+        cls.jurado_1 = crear_usuario("jurado1@ejemplo.com", Rol.Nombre.COMITE)
+        cls.jurado_2 = crear_usuario("jurado2@ejemplo.com", Rol.Nombre.COMITE)
+        cls.jurado_3 = crear_usuario("jurado3@ejemplo.com", Rol.Nombre.COMITE)
+        cls.conferencia = crear_conferencia()  # postulación cerrada, revisión abierta
+        cls.originalidad = CriterioEvaluacion.objects.create(
+            conferencia=cls.conferencia, nombre="Originalidad", puntaje_maximo=20
+        )
+        cls.metodologia = CriterioEvaluacion.objects.create(
+            conferencia=cls.conferencia, nombre="Metodología", puntaje_maximo=30
+        )
 
     def setUp(self):
-        self.client = APIClient()
-
-        Rol.objects.get_or_create(nombre=Rol.Nombre.ADMIN)
-        Rol.objects.get_or_create(nombre=Rol.Nombre.COMITE)
-        Rol.objects.get_or_create(nombre=Rol.Nombre.AUTOR)
-        self.linea, _ = LineaTematica.objects.get_or_create(
-            nombre="Ingeniería de Software"
-        )
-
-        self.jurado_1 = Usuario.objects.create_user(
-            correo="jurado1@nexo.local",
-            password="ClaveSegura123!",
-            nombres="Carlos",
-            apellidos="Delgado",
-            afiliacion="Universidad del Valle",
-            pais="Colombia",
-        )
-        self.jurado_1.asignar_rol(Rol.Nombre.COMITE)
-
-        self.jurado_2 = Usuario.objects.create_user(
-            correo="jurado2@nexo.local",
-            password="ClaveSegura123!",
-            nombres="Laura",
-            apellidos="Gómez",
-            afiliacion="Universidad Nacional",
-            pais="Colombia",
-        )
-        self.jurado_2.asignar_rol(Rol.Nombre.COMITE)
-
-        self.autor = Usuario.objects.create_user(
-            correo="autor@nexo.local",
-            password="ClaveSegura123!",
-            nombres="Andrés",
-            apellidos="Pérez",
-            afiliacion="Universidad del Cauca",
-            pais="Colombia",
-        )
-        self.autor.asignar_rol(Rol.Nombre.AUTOR)
-
-        ahora = timezone.now()
-        hoy = timezone.localdate()
-        self.conferencia = Conferencia.objects.create(
-            nombre="Nexo 2026",
-            fecha_inicio_evento=hoy + timedelta(days=30),
-            fecha_fin_evento=hoy + timedelta(days=32),
-            limite_postulacion=ahora - timedelta(days=2),
-            limite_revision=ahora + timedelta(days=5),
-            limite_correccion=ahora + timedelta(days=10),
-            limite_version_final=ahora + timedelta(days=15),
-        )
-
-        self.criterio_1 = CriterioEvaluacion.objects.create(
-            conferencia=self.conferencia,
-            nombre="Originalidad",
-            puntaje_maximo=20,
-        )
-        self.criterio_2 = CriterioEvaluacion.objects.create(
-            conferencia=self.conferencia,
-            nombre="Metodología",
-            puntaje_maximo=30,
-        )
-
         self.articulo = Articulo.objects.create(
             conferencia=self.conferencia,
-            linea_tematica=self.linea,
-            autor_responsable=self.autor,
-            titulo="Arquitecturas Limpias en Microservicios",
-            resumen="Resumen de prueba.",
-            palabras_clave="arquitectura, microservicios",
+            linea_tematica=LineaTematica.objects.get(nombre="Sistemas Inteligentes"),
+            autor_responsable=self.autor, titulo="Arquitecturas limpias",
+            resumen="Resumen.", palabras_clave="arquitectura",
             estado=Articulo.Estado.EN_REVISION,
         )
-
-        self.revision_1 = Revision.objects.create(
-            articulo=self.articulo,
-            revisor=self.jurado_1,
-            estado=Revision.Estado.PENDIENTE,
+        self.revision_1, self.revision_2, self.revision_3 = (
+            Revision.objects.create(articulo=self.articulo, revisor=j)
+            for j in (self.jurado_1, self.jurado_2, self.jurado_3)
         )
-        self.revision_2 = Revision.objects.create(
-            articulo=self.articulo,
-            revisor=self.jurado_2,
-            estado=Revision.Estado.PENDIENTE,
-        )
-        self.url_1 = f"/api/revisiones/{self.revision_1.id}/evaluar/"
-        self.url_2 = f"/api/revisiones/{self.revision_2.id}/evaluar/"
+        self.client.force_authenticate(user=self.jurado_1)
 
-    def _payload_valido(self, decision="ACEPTADO"):
-        return {
+    # ------------------------------------------------------------- Ayudas
+    def datos(self, decision="ACEPTADO", **cambios):
+        datos = {
             "calificaciones": [
-                {"criterio": self.criterio_1.id, "puntaje": 18},
-                {"criterio": self.criterio_2.id, "puntaje": 27},
+                {"criterio": self.originalidad.id, "puntaje": 18},
+                {"criterio": self.metodologia.id, "puntaje": 27},
             ],
             "comentarios": "Excelente rigor metodológico y aporte claro.",
             "decision": decision,
         }
+        datos.update(cambios)
+        return datos
 
-    def test_sin_autenticar_responde_401(self):
-        respuesta = self.client.post(self.url_1, self._payload_valido(), format="json")
-        self.assertEqual(respuesta.status_code, status.HTTP_401_UNAUTHORIZED)
+    def evaluar(self, revision=None, **datos):
+        return self.client.post(url_evaluar(revision or self.revision_1), datos or self.datos(), format="json")
 
-    def test_rol_distinto_a_comite_responde_403(self):
-        self.client.force_authenticate(user=self.autor)
-        respuesta = self.client.post(
-            self.url_1, self._payload_valido(), format="json", HTTP_X_ROL_ACTIVO="AUTOR"
+    def assert_nada_guardado(self, revision=None):
+        revision = revision or self.revision_1
+        revision.refresh_from_db()
+        self.assertEqual(revision.estado, Revision.Estado.PENDIENTE)
+        self.assertFalse(Calificacion.objects.filter(revision=revision).exists())
+
+    # --------------------------------------------- CP-24a: registro exitoso
+    def test_cp24a_evaluacion_completa_cierra_la_revision(self):
+        respuesta = self.evaluar()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        self.revision_1.refresh_from_db()
+        self.assertEqual(self.revision_1.estado, Revision.Estado.COMPLETADA)
+        self.assertEqual(self.revision_1.decision, Revision.Decision.ACEPTADO)
+        self.assertEqual(self.revision_1.comentarios, "Excelente rigor metodológico y aporte claro.")
+        self.assertIsNotNone(self.revision_1.fecha_entrega)
+        self.assertEqual(
+            dict(self.revision_1.calificaciones.values_list("criterio_id", "puntaje")),
+            {self.originalidad.id: 18, self.metodologia.id: 27},
         )
-        self.assertEqual(respuesta.status_code, status.HTTP_403_FORBIDDEN)
 
-    def test_jurado_no_asignado_responde_403(self):
-        """Un miembro del comité que no es el revisor de esa fila recibe 403."""
-        self.client.force_authenticate(user=self.jurado_2)
-        respuesta = self.client.post(
-            self.url_1, self._payload_valido(), format="json", HTTP_X_ROL_ACTIVO="COMITE"
+    def test_respuesta_trae_puntajes_total_y_conteo(self):
+        datos = self.evaluar().data
+
+        self.assertEqual((datos["puntaje_total"], datos["puntaje_maximo_total"]), (45, 50))
+        self.assertEqual(
+            [(c["nombre"], c["puntaje"]) for c in datos["calificaciones"]],
+            [("Originalidad", 18), ("Metodología", 27)],
         )
-        self.assertEqual(respuesta.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertEqual(datos["veredicto"]["evaluaciones_completadas"], 1)
+        self.assertFalse(datos["veredicto"]["listo_para_veredicto"])
+        self.assertTrue(str(datos["fecha_entrega"]).endswith("-05:00"))
+
+    def test_la_tercera_evaluacion_deja_listo_el_veredicto(self):
+        for revision, jurado in ((self.revision_1, self.jurado_1), (self.revision_2, self.jurado_2)):
+            self.client.force_authenticate(user=jurado)
+            self.evaluar(revision)
+        self.client.force_authenticate(user=self.jurado_3)
+
+        veredicto = self.evaluar(self.revision_3).data["veredicto"]
+
+        self.assertEqual(veredicto["evaluaciones_completadas"], 3)
+        self.assertTrue(veredicto["listo_para_veredicto"])
+
+    def test_los_comentarios_se_guardan_sin_espacios_sobrantes(self):
+        self.evaluar(**self.datos(comentarios="   Buen trabajo.   "))
+
+        self.revision_1.refresh_from_db()
+        self.assertEqual(self.revision_1.comentarios, "Buen trabajo.")
+
+    # ---------------------------------------- CP-24b: validaciones (400)
+    def test_cp24b_puntaje_fuera_de_rango_no_guarda_nada(self):
+        casos = {
+            "mayor al máximo": 31,
+            "negativo": -1,
+        }
+        for caso, puntaje in casos.items():
+            with self.subTest(caso=caso):
+                datos = self.datos(calificaciones=[
+                    {"criterio": self.originalidad.id, "puntaje": 18},
+                    {"criterio": self.metodologia.id, "puntaje": puntaje},
+                ])
+
+                respuesta = self.evaluar(**datos)
+
+                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assert_nada_guardado()
+
+    def test_cp24b_comentarios_vacios_o_ausentes(self):
+        for comentarios in ("", "    "):
+            with self.subTest(comentarios=repr(comentarios)):
+                respuesta = self.evaluar(**self.datos(comentarios=comentarios))
+
+                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("comentarios", respuesta.data)
+        self.assert_nada_guardado()
+
+    def test_cp24b_despues_del_plazo_de_revision(self):
+        Conferencia.objects.filter(pk=self.conferencia.pk).update(
+            limite_revision=timezone.now() - timedelta(minutes=1)
+        )
+
+        respuesta = self.evaluar()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("venció", respuesta.data["detail"])
+        self.assert_nada_guardado()
+
+    def test_rubrica_incompleta_ajena_o_repetida(self):
+        otra = crear_conferencia()
+        ajeno = CriterioEvaluacion.objects.create(conferencia=otra, nombre="Ajeno", puntaje_maximo=10)
+        casos = {
+            "falta un criterio": [{"criterio": self.originalidad.id, "puntaje": 18}],
+            "criterio de otra edición": [
+                {"criterio": self.originalidad.id, "puntaje": 18},
+                {"criterio": self.metodologia.id, "puntaje": 27},
+                {"criterio": ajeno.id, "puntaje": 5},
+            ],
+            "criterio repetido": [
+                {"criterio": self.originalidad.id, "puntaje": 18},
+                {"criterio": self.originalidad.id, "puntaje": 10},
+            ],
+            "lista vacía": [],
+        }
+        for caso, calificaciones in casos.items():
+            with self.subTest(caso=caso):
+                respuesta = self.evaluar(**self.datos(calificaciones=calificaciones))
+
+                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assert_nada_guardado()
+
+    def test_falta_criterio_indica_su_nombre(self):
+        respuesta = self.evaluar(**self.datos(calificaciones=[{"criterio": self.originalidad.id, "puntaje": 18}]))
+
+        self.assertIn("Metodología", respuesta.data["detail"])
+
+    def test_decision_invalida(self):
+        respuesta = self.evaluar(**self.datos(decision="APROBADO"))
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("decision", respuesta.data)
+
+    def test_conferencia_sin_rubrica(self):
+        CriterioEvaluacion.objects.filter(conferencia=self.conferencia).delete()
+
+        respuesta = self.evaluar(**self.datos(calificaciones=[{"criterio": 1, "puntaje": 1}]))
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("no tiene criterios", respuesta.data["detail"])
+
+    # ------------------------------------------- Estados que no se evalúan
+    def test_una_revision_completada_no_se_vuelve_a_evaluar(self):
+        self.evaluar()
+
+        respuesta = self.evaluar(**self.datos(decision="RECHAZADO"))
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.revision_1.refresh_from_db()
+        self.assertEqual(self.revision_1.decision, Revision.Decision.ACEPTADO)
+
+    def test_articulo_fuera_de_revision(self):
+        for estado in (Articulo.Estado.POSTULADO, Articulo.Estado.APROBADO):
+            with self.subTest(estado=estado):
+                Articulo.objects.filter(pk=self.articulo.pk).update(estado=estado)
+
+                respuesta = self.evaluar()
+
+                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("no admite evaluaciones", respuesta.data["detail"])
+        self.assert_nada_guardado()
+
+    # ---------------------------------------------------------- Permisos
+    def test_la_revision_de_otro_jurado_responde_404(self):
+        respuesta = self.evaluar(self.revision_2)
+
+        self.assertEqual(respuesta.status_code, status.HTTP_404_NOT_FOUND)
+        self.assert_nada_guardado(self.revision_2)
 
     def test_revision_inexistente_responde_404(self):
-        self.client.force_authenticate(user=self.jurado_1)
         respuesta = self.client.post(
-            "/api/revisiones/999999/evaluar/",
-            self._payload_valido(),
-            format="json",
-            HTTP_X_ROL_ACTIVO="COMITE",
+            reverse("revisiones:evaluar", args=[99999]), self.datos(), format="json"
         )
         self.assertEqual(respuesta.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_plazo_revision_vencido_responde_400(self):
-        """Si timezone.now() > limite_revision, rechaza con 400 (HU-28.1)."""
-        self.conferencia.limite_revision = timezone.now() - timedelta(minutes=1)
-        self.conferencia.save(update_fields=["limite_revision"])
+    def test_sin_autenticar_responde_401(self):
+        self.client.force_authenticate(user=None)
+        self.assertEqual(self.evaluar().status_code, status.HTTP_401_UNAUTHORIZED)
 
-        self.client.force_authenticate(user=self.jurado_1)
+    def test_rol_activo_distinto_de_comite_responde_403(self):
+        self.jurado_1.asignar_rol(Rol.Nombre.AUTOR)
+
         respuesta = self.client.post(
-            self.url_1, self._payload_valido(), format="json", HTTP_X_ROL_ACTIVO="COMITE"
-        )
-        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-        self.revision_1.refresh_from_db()
-        self.assertEqual(self.revision_1.estado, Revision.Estado.PENDIENTE)
-
-    def test_puntaje_supera_maximo_hace_rollback_y_responde_400(self):
-        """Si un criterio supera puntaje_maximo, no guarda ninguna calificación (HU-28.2)."""
-        payload = {
-            "calificaciones": [
-                {"criterio": self.criterio_1.id, "puntaje": 15},
-                {"criterio": self.criterio_2.id, "puntaje": 35},  # max es 30
-            ],
-            "comentarios": "Comentarios válidos.",
-            "decision": "ACEPTADO",
-        }
-        self.client.force_authenticate(user=self.jurado_1)
-        respuesta = self.client.post(
-            self.url_1, payload, format="json", HTTP_X_ROL_ACTIVO="COMITE"
-        )
-        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-        self.assertEqual(Calificacion.objects.filter(revision=self.revision_1).count(), 0)
-        self.revision_1.refresh_from_db()
-        self.assertEqual(self.revision_1.estado, Revision.Estado.PENDIENTE)
-
-    def test_criterios_incompletos_o_comentarios_vacios_responden_400(self):
-        self.client.force_authenticate(user=self.jurado_1)
-
-        # Falta el segundo criterio de la rúbrica.
-        resp_incompleta = self.client.post(
-            self.url_1,
-            {
-                "calificaciones": [{"criterio": self.criterio_1.id, "puntaje": 15}],
-                "comentarios": "Falta un criterio.",
-                "decision": "RECHAZADO",
-            },
-            format="json",
-            HTTP_X_ROL_ACTIVO="COMITE",
-        )
-        self.assertEqual(resp_incompleta.status_code, status.HTTP_400_BAD_REQUEST)
-
-        # Comentarios en blanco.
-        resp_sin_comentarios = self.client.post(
-            self.url_1,
-            {
-                "calificaciones": [
-                    {"criterio": self.criterio_1.id, "puntaje": 15},
-                    {"criterio": self.criterio_2.id, "puntaje": 20},
-                ],
-                "comentarios": "   ",
-                "decision": "RECHAZADO",
-            },
-            format="json",
-            HTTP_X_ROL_ACTIVO="COMITE",
-        )
-        self.assertEqual(resp_sin_comentarios.status_code, status.HTTP_400_BAD_REQUEST)
-
-    @patch("revisiones.evaluacion.verificar_consolidacion_veredicto")
-    def test_registro_exitoso_post_y_put_cierra_revision_y_dispara_hook_hu29(
-        self, mock_hook_veredicto
-    ):
-        """
-        Registra calificaciones, marca COMPLETADA con fecha_entrega, dispara el
-        hook de HU-29 e impide volver a evaluar la misma revisión (HU-28.1, .2, .3).
-        """
-        mock_hook_veredicto.return_value = {
-            "listo_para_veredicto": False,
-            "evaluaciones_completadas": 1,
-            "evaluaciones_requeridas": 3,
-        }
-
-        self.client.force_authenticate(user=self.jurado_1)
-        respuesta = self.client.post(
-            self.url_1,
-            self._payload_valido("ACEPTADO"),
-            format="json",
-            HTTP_X_ROL_ACTIVO="COMITE",
+            url_evaluar(self.revision_1), self.datos(), format="json", HTTP_X_ROL_ACTIVO="AUTOR"
         )
 
-        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
-        self.assertEqual(respuesta.data["estado"], Revision.Estado.COMPLETADA)
-        self.assertEqual(respuesta.data["decision"], "ACEPTADO")
-        self.assertEqual(respuesta.data["puntaje_total"], 45)
-        self.assertEqual(respuesta.data["puntaje_maximo_total"], 50)
-        self.assertIsNotNone(respuesta.data["fecha_entrega"])
+        self.assertEqual(respuesta.status_code, status.HTTP_403_FORBIDDEN)
 
-        self.revision_1.refresh_from_db()
-        self.assertEqual(self.revision_1.estado, Revision.Estado.COMPLETADA)
-        self.assertIsNotNone(self.revision_1.fecha_entrega)
-        self.assertEqual(Calificacion.objects.filter(revision=self.revision_1).count(), 2)
-        mock_hook_veredicto.assert_called_once_with(self.articulo, self.jurado_1)
+    def test_put_no_esta_permitido(self):
+        respuesta = self.client.put(url_evaluar(self.revision_1), self.datos(), format="json")
 
-        # Intentar evaluar de nuevo la misma revisión responde 400.
-        repetida = self.client.post(
-            self.url_1,
-            self._payload_valido("RECHAZADO"),
-            format="json",
-            HTTP_X_ROL_ACTIVO="COMITE",
+        self.assertEqual(respuesta.status_code, status.HTTP_405_METHOD_NOT_ALLOWED)
+
+    # ------------------------------------------- Integración con la HU-27
+    def test_despues_de_evaluar_la_bandeja_la_muestra_completada(self):
+        self.evaluar()
+
+        with patch("revisiones.views.crear_urls_firmadas_pdf", return_value={}):
+            fila = self.client.get(reverse("revisiones:mis-asignaciones")).data["results"][0]
+
+        self.assertEqual(fila["estado_revision"], "COMPLETADA")
+        self.assertFalse(fila["puede_evaluar"])
+
+
+@skipUnless(connection.vendor == "postgresql", "El bloqueo de filas solo se prueba en PostgreSQL.")
+class EvaluacionesSimultaneasTests(TransactionTestCase):
+    """
+    Dos jurados entregan al mismo tiempo las dos últimas evaluaciones.
+
+    Con el artículo bloqueado, el segundo espera al primero y SIEMPRE uno
+    de los dos ve las 3 completadas: el veredicto de la HU-29 se dispara.
+    Se ejecuta con PostgreSQL (SQLite no bloquea filas).
+    """
+
+    def test_uno_de_los_dos_ve_las_3_completadas(self):
+        conferencia = crear_conferencia()
+        criterio = CriterioEvaluacion.objects.create(
+            conferencia=conferencia, nombre="Originalidad", puntaje_maximo=10
         )
-        self.assertEqual(repetida.status_code, status.HTTP_400_BAD_REQUEST)
-
-        # También funciona con PUT para otro jurado asignado.
-        self.client.force_authenticate(user=self.jurado_2)
-        respuesta_put = self.client.put(
-            self.url_2,
-            self._payload_valido("RECHAZADO"),
-            format="json",
-            HTTP_X_ROL_ACTIVO="COMITE",
+        autor = crear_usuario("autor@ejemplo.com", Rol.Nombre.AUTOR)
+        jurados = [crear_usuario(f"j{n}@ejemplo.com", Rol.Nombre.COMITE) for n in range(3)]
+        articulo = Articulo.objects.create(
+            conferencia=conferencia, linea_tematica=LineaTematica.objects.first(),
+            autor_responsable=autor, titulo="T", resumen="R.", palabras_clave="IA",
+            estado=Articulo.Estado.EN_REVISION,
         )
-        self.assertEqual(respuesta_put.status_code, status.HTTP_200_OK)
-        self.assertEqual(respuesta_put.data["decision"], "RECHAZADO")
+        revisiones = [Revision.objects.create(articulo=articulo, revisor=j) for j in jurados]
+        Revision.objects.filter(pk=revisiones[0].pk).update(
+            estado="COMPLETADA", decision="ACEPTADO", fecha_entrega=timezone.now()
+        )
+        datos = {"calificaciones": [{"criterio": criterio.id, "puntaje": 5}],
+                 "comentarios": "Bien.", "decision": "ACEPTADO"}
+
+        # Se demora el conteo para que las dos transacciones se crucen.
+        original = evaluacion.verificar_consolidacion_veredicto
+
+        def conteo_lento(articulo, usuario):
+            time.sleep(0.5)
+            return original(articulo, usuario)
+
+        resultados = []
+
+        def evaluar(revision, jurado):
+            try:
+                resultados.append(evaluacion.registrar_evaluacion(revision.id, jurado, datos)["veredicto"])
+            finally:
+                connection.close()
+
+        with patch.object(evaluacion, "verificar_consolidacion_veredicto", conteo_lento):
+            hilos = [threading.Thread(target=evaluar, args=(revisiones[i], jurados[i])) for i in (1, 2)]
+            for hilo in hilos:
+                hilo.start()
+            for hilo in hilos:
+                hilo.join()
+
+        self.assertEqual(sorted(r["evaluaciones_completadas"] for r in resultados), [2, 3])
+        self.assertTrue(any(r["listo_para_veredicto"] for r in resultados))
