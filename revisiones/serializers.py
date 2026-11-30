@@ -168,8 +168,16 @@ class RevisionDetalleSerializer(RevisionBandejaSerializer):
         ]
 
 
+# ===========================================================================
+# HU-28: REGISTRO DE LA EVALUACIÓN
+# ===========================================================================
 class CalificacionItemSerializer(serializers.Serializer):
-    """Puntaje asignado a un criterio individual de la rúbrica (HU-28.2)."""
+    """
+    Puntaje de un criterio de la rúbrica (HU-28.1b).
+
+    Aquí solo se valida que sean enteros y que el puntaje no sea negativo.
+    El máximo depende del criterio y lo revisa evaluacion.validar_rubrica().
+    """
 
     criterio = serializers.IntegerField(min_value=1)
     puntaje = serializers.IntegerField(min_value=0)
@@ -177,7 +185,10 @@ class CalificacionItemSerializer(serializers.Serializer):
 
 class RegistrarEvaluacionSerializer(serializers.Serializer):
     """
-    Valida la forma del payload enviado por el jurado al evaluar (HU-28.2).
+    Forma de la evaluación que envía el jurado (HU-28.1b).
+
+    Las reglas que necesitan la base de datos (rúbrica completa, máximo de
+    cada criterio, plazo y estado) están en evaluacion.py.
 
     Entrada (JSON):
     {

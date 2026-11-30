@@ -27,16 +27,16 @@ from .asignacion import (
     asignar_jurados_manualmente,
     datos_asignacion_manual,
 )
+from .evaluacion import registrar_evaluacion
 from .filters import RevisionFilter
 from .models import Revision
 from .serializers import (
     AsignacionManualSerializer,
+    RegistrarEvaluacionSerializer,
     RevisionBandejaSerializer,
     RevisionDetalleSerializer,
     ultima_version,
 )
-from .evaluacion import registrar_evaluacion
-from .serializers import RegistrarEvaluacionSerializer
 
 logger = logging.getLogger(__name__)
 
@@ -246,28 +246,46 @@ class RevisionDetalleView(RevisionesDelJuradoMixin, generics.RetrieveAPIView):
         return Response(serializer.data)
 
 
+# ===========================================================================
+# HU-28: REGISTRO DE LA EVALUACIÓN
+# ===========================================================================
 class RegistrarEvaluacionView(APIView):
     """
-    POST y PUT /api/revisiones/{id}/evaluar/   (HU-28.1, HU-28.2 y HU-28.3)
+    POST /api/revisiones/{id}/evaluar/   (HU-28.1a, 28.1b y 28.1c)
 
-    Registra la evaluación de un jurado sobre su revisión asignada:
-    - Valida rol activo COMITE (X-Rol-Activo: COMITE).
-    - Verifica titularidad (revisor_id == request.user.id) y plazo vigente.
-    - Guarda atómicamente los puntajes por criterio, comentarios y decisión,
-      marca la revisión como COMPLETADA y dispara el hook de veredicto (HU-29).
+    El jurado entrega su evaluación: un puntaje por cada criterio de la
+    rúbrica, comentarios para el autor y su decisión.
+
+    Entrada (JSON):
+      {"calificaciones": [{"criterio": 1, "puntaje": 18}, {"criterio": 2, "puntaje": 27}],
+       "comentarios": "Retroalimentación para el autor.",
+       "decision": "ACEPTADO"}
+
+    Solo POST: una evaluación entregada no se modifica (cambiaría el
+    veredicto de la HU-29), así que no hay PUT.
+
+    Quién puede usarlo: el jurado asignado, con el rol activo COMITE.
+
+    Respuestas:
+      - 200 OK:           la revisión COMPLETADA, con sus puntajes, el total y
+                          el estado del conteo para el veredicto.
+      - 400 Bad Request:  datos con formato inválido (error en el campo); o
+                          la rúbrica incompleta, un criterio ajeno, un puntaje
+                          mayor al máximo, la revisión ya completada, el
+                          artículo fuera de revisión o el plazo vencido ("detail").
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
+      - 404 Not Found:    la revisión no existe o es de otro jurado.
     """
 
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
-    def _procesar(self, request, pk):
+    def post(self, request, pk):
+        # Paso 1: forma de los datos (400 por campo).
         serializer = RegistrarEvaluacionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+
+        # Paso 2: reglas de la revisión, del plazo y de la rúbrica (400 o 404).
         resultado = registrar_evaluacion(pk, request.user, serializer.validated_data)
         return Response(resultado, status=status.HTTP_200_OK)
-
-    def post(self, request, pk):
-        return self._procesar(request, pk)
-
-    def put(self, request, pk):
-        return self._procesar(request, pk)

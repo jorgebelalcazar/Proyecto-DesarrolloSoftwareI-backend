@@ -35,9 +35,11 @@ class JuradosInvalidos(APIException):
     default_detail = "Los jurados enviados no son válidos para este artículo."
     default_code = "jurados_invalidos"
 
+
+
 class EvaluacionNoDisponible(APIException):
     """
-    La revisión no se puede evaluar en este momento. Responde 400 (HU-28.1).
+    La revisión no se puede evaluar en este momento. Responde 400 (HU-28.1a).
 
     Casos: el plazo de revisión ya venció, la revisión ya fue completada
     o el artículo no está en estado EN_REVISION.
@@ -50,7 +52,7 @@ class EvaluacionNoDisponible(APIException):
 
 class EvaluacionInvalida(APIException):
     """
-    Los puntajes de la rúbrica no cumplen las reglas. Responde 400 (HU-28.2).
+    Los puntajes de la rúbrica no cumplen las reglas. Responde 400 (HU-28.1b).
 
     Casos: faltan criterios de la rúbrica de la conferencia, se envían
     criterios de otra edición o algún puntaje supera el máximo permitido.
