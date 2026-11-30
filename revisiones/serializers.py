@@ -166,3 +166,65 @@ class RevisionDetalleSerializer(RevisionBandejaSerializer):
             {"criterio": c.criterio_id, "puntaje": c.puntaje}
             for c in revision.calificaciones.all()
         ]
+
+
+# ===========================================================================
+# HU-28: REGISTRO DE LA EVALUACIÓN
+# ===========================================================================
+class CalificacionItemSerializer(serializers.Serializer):
+    """
+    Puntaje de un criterio de la rúbrica (HU-28.1b).
+
+    Aquí solo se valida que sean enteros y que el puntaje no sea negativo.
+    El máximo depende del criterio y lo revisa evaluacion.validar_rubrica().
+    """
+
+    criterio = serializers.IntegerField(min_value=1)
+    puntaje = serializers.IntegerField(min_value=0)
+
+
+class RegistrarEvaluacionSerializer(serializers.Serializer):
+    """
+    Forma de la evaluación que envía el jurado (HU-28.1b).
+
+    Las reglas que necesitan la base de datos (rúbrica completa, máximo de
+    cada criterio, plazo y estado) están en evaluacion.py.
+
+    Entrada (JSON):
+    {
+        "calificaciones": [{"criterio": 1, "puntaje": 18}, ...],
+        "comentarios": "Retroalimentación detallada para el autor.",
+        "decision": "ACEPTADO"
+    }
+    """
+
+    calificaciones = serializers.ListField(
+        child=CalificacionItemSerializer(),
+        allow_empty=False,
+        error_messages={
+            "not_a_list": "Debe enviar una lista con las calificaciones de la rúbrica.",
+            "empty": "Debe calificar todos los criterios de la rúbrica.",
+        },
+    )
+    comentarios = serializers.CharField(
+        allow_blank=False,
+        trim_whitespace=True,
+        error_messages={
+            "blank": "Los comentarios de retroalimentación son obligatorios.",
+            "required": "Los comentarios de retroalimentación son obligatorios.",
+        },
+    )
+    decision = serializers.ChoiceField(
+        choices=Revision.Decision.choices,
+        error_messages={
+            "invalid_choice": "La decisión debe ser ACEPTADO o RECHAZADO.",
+        },
+    )
+
+    def validate_calificaciones(self, items):
+        ids = [item["criterio"] for item in items]
+        if len(set(ids)) != len(ids):
+            raise serializers.ValidationError(
+                "No puede enviar criterios repetidos en la evaluación."
+            )
+        return items

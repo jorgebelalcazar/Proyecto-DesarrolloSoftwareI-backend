@@ -27,10 +27,12 @@ from .asignacion import (
     asignar_jurados_manualmente,
     datos_asignacion_manual,
 )
+from .evaluacion import registrar_evaluacion
 from .filters import RevisionFilter
 from .models import Revision
 from .serializers import (
     AsignacionManualSerializer,
+    RegistrarEvaluacionSerializer,
     RevisionBandejaSerializer,
     RevisionDetalleSerializer,
     ultima_version,
@@ -242,3 +244,48 @@ class RevisionDetalleView(RevisionesDelJuradoMixin, generics.RetrieveAPIView):
 
         serializer = self.get_serializer(revision, context={**self.get_serializer_context(), "urls": urls})
         return Response(serializer.data)
+
+
+# ===========================================================================
+# HU-28: REGISTRO DE LA EVALUACIÓN
+# ===========================================================================
+class RegistrarEvaluacionView(APIView):
+    """
+    POST /api/revisiones/{id}/evaluar/   (HU-28.1a, 28.1b y 28.1c)
+
+    El jurado entrega su evaluación: un puntaje por cada criterio de la
+    rúbrica, comentarios para el autor y su decisión.
+
+    Entrada (JSON):
+      {"calificaciones": [{"criterio": 1, "puntaje": 18}, {"criterio": 2, "puntaje": 27}],
+       "comentarios": "Retroalimentación para el autor.",
+       "decision": "ACEPTADO"}
+
+    Solo POST: una evaluación entregada no se modifica (cambiaría el
+    veredicto de la HU-29), así que no hay PUT.
+
+    Quién puede usarlo: el jurado asignado, con el rol activo COMITE.
+
+    Respuestas:
+      - 200 OK:           la revisión COMPLETADA, con sus puntajes, el total y
+                          el estado del conteo para el veredicto.
+      - 400 Bad Request:  datos con formato inválido (error en el campo); o
+                          la rúbrica incompleta, un criterio ajeno, un puntaje
+                          mayor al máximo, la revisión ya completada, el
+                          artículo fuera de revisión o el plazo vencido ("detail").
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
+      - 404 Not Found:    la revisión no existe o es de otro jurado.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def post(self, request, pk):
+        # Paso 1: forma de los datos (400 por campo).
+        serializer = RegistrarEvaluacionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        # Paso 2: reglas de la revisión, del plazo y de la rúbrica (400 o 404).
+        resultado = registrar_evaluacion(pk, request.user, serializer.validated_data)
+        return Response(resultado, status=status.HTTP_200_OK)
