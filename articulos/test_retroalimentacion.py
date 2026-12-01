@@ -1,6 +1,17 @@
-"""Pruebas de visibilidad de la retroalimentación de la HU-29."""
+"""
+Pruebas de la retroalimentación anónima en el detalle del artículo (HU-29.1b).
 
-from datetime import timedelta
+Endpoint: GET /api/articulos/{id}/   (la ficha de la HU-19)
+
+Cubren:
+  - El autor dueño y el Comité ven el veredicto y las 3 evaluaciones.
+  - Las evaluaciones son anónimas: "Jurado 1/2/3", sin id, nombre ni correo.
+  - Puntajes por criterio, totales y fecha en hora de Colombia.
+  - Mientras no hay veredicto, "retroalimentacion" es null.
+  - Un autor ajeno sigue recibiendo 403 (regla de la HU-19).
+"""
+
+import json
 
 from django.urls import reverse
 from django.utils import timezone
@@ -8,89 +19,117 @@ from rest_framework import status
 from rest_framework.test import APITestCase
 
 from articulos.models import Articulo
-from conferencias.models import Conferencia
+from conferencias.models import CriterioEvaluacion
 from core.models import LineaTematica
-from revisiones.models import Revision
+from revisiones.models import Calificacion, Revision
+from revisiones.test_asignacion_automatica import crear_conferencia, crear_usuario
 from usuarios.models import Rol
-from revisiones.test_asignacion_automatica import crear_usuario
 
 
 class RetroalimentacionArticuloTests(APITestCase):
-    """Comprueba visibilidad de comentarios desde el detalle autorizado."""
-
     @classmethod
     def setUpTestData(cls):
-        """Crea autores, jurados, Comité y el artículo con tres evaluaciones."""
-        cls.autor = crear_usuario("autor-retro@ejemplo.com", Rol.Nombre.AUTOR)
-        cls.otro_autor = crear_usuario("otro-retro@ejemplo.com", Rol.Nombre.AUTOR)
-        cls.comite = crear_usuario("comite-retro@ejemplo.com", Rol.Nombre.COMITE)
-        cls.jurados = [
-            crear_usuario(f"j{i}-retro@ejemplo.com", Rol.Nombre.COMITE)
-            for i in range(1, 4)
-        ]
-        ahora = timezone.now()
-        hoy = timezone.localdate()
-        conferencia = Conferencia.objects.create(
-            nombre="Nexo retroalimentación",
-            limite_postulacion=ahora + timedelta(days=10),
-            limite_revision=ahora + timedelta(days=20),
-            limite_correccion=ahora + timedelta(days=30),
-            limite_version_final=ahora + timedelta(days=40),
-            fecha_inicio_evento=hoy + timedelta(days=50),
-            fecha_fin_evento=hoy + timedelta(days=52),
+        """Un artículo APROBADO 2-1, con sus 3 evaluaciones y puntajes."""
+        cls.autor = crear_usuario("autor@ejemplo.com", Rol.Nombre.AUTOR)
+        cls.otro_autor = crear_usuario("otro@ejemplo.com", Rol.Nombre.AUTOR)
+        cls.comite = crear_usuario("comite@ejemplo.com", Rol.Nombre.COMITE)
+        cls.jurados = [crear_usuario(f"jurado{n}@ejemplo.com", Rol.Nombre.COMITE) for n in (1, 2, 3)]
+        conferencia = crear_conferencia()
+        originalidad = CriterioEvaluacion.objects.create(
+            conferencia=conferencia, nombre="Originalidad", puntaje_maximo=20
+        )
+        metodologia = CriterioEvaluacion.objects.create(
+            conferencia=conferencia, nombre="Metodología", puntaje_maximo=30
         )
         cls.articulo = Articulo.objects.create(
             conferencia=conferencia,
             linea_tematica=LineaTematica.objects.get(nombre="Sistemas Inteligentes"),
-            autor_responsable=cls.autor,
-            titulo="Retroalimentación privada",
-            resumen="Resumen.",
-            palabras_clave="revisión",
+            autor_responsable=cls.autor, titulo="Arquitecturas limpias",
+            resumen="Resumen.", palabras_clave="arquitectura",
             estado=Articulo.Estado.APROBADO,
         )
-        for jurado in cls.jurados:
-            Revision.objects.create(
-                articulo=cls.articulo,
-                revisor=jurado,
-                estado=Revision.Estado.COMPLETADA,
-                decision=Revision.Decision.ACEPTADO,
-                comentarios=f"Comentario privado de {jurado.nombres}.",
-                fecha_entrega=timezone.now(),
+        decisiones = ["ACEPTADO", "RECHAZADO", "ACEPTADO"]
+        for numero, (jurado, decision) in enumerate(zip(cls.jurados, decisiones), start=1):
+            revision = Revision.objects.create(
+                articulo=cls.articulo, revisor=jurado,
+                estado=Revision.Estado.COMPLETADA, decision=decision,
+                comentarios=f"Comentario del jurado {numero}.", fecha_entrega=timezone.now(),
             )
+            Calificacion.objects.create(revision=revision, criterio=originalidad, puntaje=10 + numero)
+            Calificacion.objects.create(revision=revision, criterio=metodologia, puntaje=20 + numero)
 
     def consultar_como(self, usuario, rol):
-        """Consulta el detalle con el rol activo pedido."""
         self.client.force_authenticate(user=usuario)
         return self.client.get(
-            reverse("articulos:detalle", args=[self.articulo.pk]),
-            HTTP_X_ROL_ACTIVO=rol,
+            reverse("articulos:detalle", args=[self.articulo.pk]), HTTP_X_ROL_ACTIVO=rol
         )
 
-    def test_autor_ve_sus_comentarios_y_comite_ve_el_consolidado(self):
-        """El autor dueño y el Comité reciben veredicto y comentarios."""
-        autor = self.consultar_como(self.autor, "AUTOR")
-        comite = self.consultar_como(self.comite, "COMITE")
+    # --------------------------------------------------- Quién la ve
+    def test_el_autor_y_el_comite_ven_el_veredicto_y_las_3_evaluaciones(self):
+        for usuario, rol in ((self.autor, "AUTOR"), (self.comite, "COMITE")):
+            with self.subTest(rol=rol):
+                respuesta = self.consultar_como(usuario, rol)
 
-        for respuesta in (autor, comite):
-            self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
-            self.assertEqual(respuesta.data["retroalimentacion"]["veredicto"], "APROBADO")
-            self.assertEqual(len(respuesta.data["retroalimentacion"]["evaluaciones"]), 3)
-            self.assertIn(
-                "Comentario privado",
-                respuesta.data["retroalimentacion"]["evaluaciones"][0]["comentarios"],
-            )
+                self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+                retro = respuesta.data["retroalimentacion"]
+                self.assertEqual((retro["veredicto"], retro["veredicto_nombre"]), ("APROBADO", "Aprobado"))
+                self.assertEqual(retro["aceptaciones"], 2)
+                self.assertEqual(len(retro["evaluaciones"]), 3)
 
-    def test_otro_autor_no_ve_las_evaluaciones(self):
-        """Un autor ajeno recibe la denegación ya aplicada al detalle."""
+    def test_un_autor_ajeno_recibe_403(self):
         respuesta = self.consultar_como(self.otro_autor, "AUTOR")
 
         self.assertEqual(respuesta.status_code, status.HTTP_403_FORBIDDEN)
 
-    def test_no_muestra_comentarios_antes_de_un_veredicto(self):
-        """Las evaluaciones no se exponen mientras el artículo sigue en revisión."""
-        Articulo.objects.filter(pk=self.articulo.pk).update(estado=Articulo.Estado.EN_REVISION)
-
+    # ---------------------------------------------------- Anonimato
+    def test_las_evaluaciones_son_anonimas_y_en_orden_de_asignacion(self):
         respuesta = self.consultar_como(self.autor, "AUTOR")
+        evaluaciones = respuesta.data["retroalimentacion"]["evaluaciones"]
 
-        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
-        self.assertIsNone(respuesta.data["retroalimentacion"])
+        self.assertEqual(
+            [(e["jurado"], e["decision"], e["comentarios"]) for e in evaluaciones],
+            [
+                ("Jurado 1", "ACEPTADO", "Comentario del jurado 1."),
+                ("Jurado 2", "RECHAZADO", "Comentario del jurado 2."),
+                ("Jurado 3", "ACEPTADO", "Comentario del jurado 3."),
+            ],
+        )
+        retro = json.dumps(respuesta.json()["retroalimentacion"])
+        for jurado in self.jurados:
+            with self.subTest(jurado=jurado.correo):
+                self.assertNotIn(jurado.correo, retro)
+                self.assertNotIn(jurado.nombres, retro)
+        for campo in ("revisor", "revisor_id", "id"):
+            self.assertNotIn(campo, evaluaciones[0])
+
+    # ------------------------------------------- Puntajes y fechas
+    def test_trae_los_puntajes_por_criterio_y_los_totales(self):
+        evaluacion = self.consultar_como(self.autor, "AUTOR").data["retroalimentacion"]["evaluaciones"][0]
+
+        self.assertEqual(
+            evaluacion["calificaciones"],
+            [
+                {"criterio": "Originalidad", "puntaje": 11, "puntaje_maximo": 20},
+                {"criterio": "Metodología", "puntaje": 21, "puntaje_maximo": 30},
+            ],
+        )
+        self.assertEqual((evaluacion["puntaje_total"], evaluacion["puntaje_maximo_total"]), (32, 50))
+        self.assertTrue(str(evaluacion["fecha_entrega"]).endswith("-05:00"))
+
+    def test_tambien_se_muestra_con_veredicto_rechazado(self):
+        Articulo.objects.filter(pk=self.articulo.pk).update(estado=Articulo.Estado.RECHAZADO)
+
+        retro = self.consultar_como(self.autor, "AUTOR").data["retroalimentacion"]
+
+        self.assertEqual(retro["veredicto"], "RECHAZADO")
+
+    # ------------------------------------------- Sin veredicto: null
+    def test_es_null_mientras_no_hay_veredicto(self):
+        for estado in (Articulo.Estado.POSTULADO, Articulo.Estado.EN_REVISION):
+            with self.subTest(estado=estado):
+                Articulo.objects.filter(pk=self.articulo.pk).update(estado=estado)
+
+                respuesta = self.consultar_como(self.autor, "AUTOR")
+
+                self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+                self.assertIsNone(respuesta.data["retroalimentacion"])

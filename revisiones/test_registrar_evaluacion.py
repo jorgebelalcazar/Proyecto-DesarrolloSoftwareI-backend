@@ -197,7 +197,6 @@ class RegistrarEvaluacionTests(APITestCase):
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("venció", respuesta.data["detail"])
         self.assert_nada_guardado()
-
     def test_rubrica_incompleta_ajena_o_repetida(self):
         otra = crear_conferencia()
         ajeno = CriterioEvaluacion.objects.create(conferencia=otra, nombre="Ajeno", puntaje_maximo=10)
@@ -356,3 +355,8 @@ class EvaluacionesSimultaneasTests(TransactionTestCase):
 
         self.assertEqual(sorted(r["evaluaciones_completadas"] for r in resultados), [2, 3])
         self.assertTrue(any(r["listo_para_veredicto"] for r in resultados))
+        # Y el veredicto de la HU-29 se aplicó exactamente una vez.
+        articulo.refresh_from_db()
+        self.assertEqual(articulo.estado, Articulo.Estado.APROBADO)
+        self.assertEqual(HistorialEstado.objects.filter(articulo=articulo).count(), 1)
+        
