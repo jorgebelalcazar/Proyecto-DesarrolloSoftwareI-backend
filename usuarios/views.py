@@ -39,9 +39,15 @@ class RegistroAutorView(generics.CreateAPIView):
     Permite que una persona nueva cree su propia cuenta con el rol Autor
     (respuesta de la profesora G03-R1).
 
+    Exige el token de Google reCAPTCHA en el campo "captcha", que se
+    verifica antes que los demás datos (ver RegistroAutorSerializer).
+
     Respuestas:
       - 201 Created:     cuenta creada; devuelve los datos sin la clave.
       - 400 Bad Request: datos inválidos; devuelve los errores por campo.
+                         Sin CAPTCHA o con un CAPTCHA inválido, el error
+                         llega solo en "captcha".
+      - 503 Service Unavailable: Google no respondió al verificar el CAPTCHA.
     """
 
     serializer_class = RegistroAutorSerializer

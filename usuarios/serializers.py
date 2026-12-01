@@ -10,7 +10,7 @@ Un serializador cumple dos funciones:
 Contenido:
   - Validaciones compartidas: correo disponible, fortaleza de la clave y
     especialidades de los miembros del comité.
-  - RegistroAutorSerializer: auto-registro de autores (HU-01).
+  - RegistroAutorSerializer: auto-registro de autores, con reCAPTCHA (HU-01).
   - CrearUsuarioSerializer:  creación de usuarios por el Administrador
                              o el Comité (HU-02).
   - UsuarioDirectorioSerializer y UsuarioDirectorioGestionSerializer:
@@ -129,24 +129,27 @@ def validar_especialidades_comite(es_comite, especialidades):
         )
 
 
-# ===========================================================================
-# HU-01: REGISTRO DE AUTOR
-# ===========================================================================
 class RegistroAutorSerializer(serializers.ModelSerializer):
     """
     Datos del formulario de auto-registro de autores (HU-01).
 
     Entrada (JSON que envía el front-end):
       - Obligatorios: correo, nombres, apellidos, afiliacion, pais, clave,
-        confirmacion_clave y acepta_tratamiento_datos.
+        confirmacion_clave, acepta_tratamiento_datos y captcha (el token
+        del widget de Google reCAPTCHA).
       - Opcionales: tipo_documento, numero_documento y telefono.
 
     Salida (JSON que devuelve la API): los datos del usuario creado y sus
-    roles, SIN la clave.
+    roles, SIN la clave ni el captcha.
 
-    Seguridad: campos como "is_superuser" o "roles" NO están en la lista de
-    campos editables. Si alguien los envía, se ignoran (protección contra la
-    "asignación masiva"). El rol AUTOR lo asigna el sistema.
+    Seguridad:
+      - El CAPTCHA se verifica ANTES que cualquier otro campo. Así un bot
+        no puede usar el registro para averiguar qué correos ya existen
+        (el mensaje "Ya existe una cuenta..." solo lo ve quien pasa el
+        CAPTCHA), ni crear cuentas falsas en masa.
+      - Campos como "is_superuser" o "roles" NO están en la lista de campos
+        editables. Si alguien los envía, se ignoran (protección contra la
+        "asignación masiva"). El rol AUTOR lo asigna el sistema.
     """
 
     # write_only=True: la clave se recibe, pero nunca aparece en la respuesta.
@@ -158,6 +161,11 @@ class RegistroAutorSerializer(serializers.ModelSerializer):
         write_only=True, trim_whitespace=False, style={"input_type": "password"}
     )
 
+    # Token del widget de reCAPTCHA. Se verifica en to_internal_value(),
+    # antes que los demás campos; aquí se declara para que aparezca en la
+    # API navegable y nunca en la respuesta (write_only).
+    captcha = serializers.CharField(write_only=True)
+
     # Solo de lectura: aparecen en la respuesta, pero el cliente no puede enviarlos.
     # slug_field="nombre" muestra "AUTOR" en lugar del id del rol.
     roles = serializers.SlugRelatedField(many=True, read_only=True, slug_field="nombre")
@@ -168,7 +176,7 @@ class RegistroAutorSerializer(serializers.ModelSerializer):
             "id", "correo", "nombres", "apellidos", "tipo_documento",
             "numero_documento", "afiliacion", "pais", "telefono",
             "acepta_tratamiento_datos", "clave", "confirmacion_clave",
-            "roles", "fecha_registro",
+            "captcha", "roles", "fecha_registro",
         ]
         read_only_fields = ["id", "fecha_registro"]
         extra_kwargs = {
@@ -180,6 +188,32 @@ class RegistroAutorSerializer(serializers.ModelSerializer):
         }
         # Desactiva las validaciones automáticas de unicidad a nivel de objeto.
         validators = []
+
+    def to_internal_value(self, data):
+        """
+        Verifica el CAPTCHA antes de validar los demás campos.
+
+        DRF valida los campos uno por uno y después llama a validate(). Si el
+        CAPTCHA se revisara en validate(), un bot recibiría primero el error
+        "Ya existe una cuenta registrada con este correo." y podría averiguar
+        qué correos están registrados. Por eso va aquí, al comienzo.
+
+        Usa validar_captcha, la misma función del login (HU-03) y del PIN
+        (HU-06):
+          - sin token o token inválido -> 400 en el campo "captcha";
+          - Google no responde        -> 503 (falla cerrado).
+        """
+        # Importación diferida: autenticacion.serializers importa a su vez
+        # este módulo (validar_fortaleza_clave). Importarla aquí, y no al
+        # inicio del archivo, evita la importación circular.
+        from autenticacion.serializers import validar_captcha
+
+        token = data.get("captcha") if hasattr(data, "get") else None
+        if not token:
+            raise serializers.ValidationError({"captcha": ["Complete la verificación CAPTCHA."]})
+        validar_captcha(token, self.context.get("request"))
+
+        return super().to_internal_value(data)
 
     def validate_correo(self, valor):
         """Correo no registrado (caso CP-01.B)."""
@@ -211,6 +245,7 @@ class RegistroAutorSerializer(serializers.ModelSerializer):
         """
         # Paso 1: separar los campos que no son columnas del modelo.
         datos.pop("confirmacion_clave")
+        datos.pop("captcha")
         clave = datos.pop("clave")
 
         try:
