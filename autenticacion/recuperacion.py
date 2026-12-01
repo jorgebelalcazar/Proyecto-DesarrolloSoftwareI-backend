@@ -6,7 +6,8 @@ Flujo completo de la recuperación:
      activa, se genera un PIN de 6 dígitos, se guarda su hash y se le envía
      por correo.
   2. HU-07 (confirmar_recuperacion): el usuario escribe su correo, el PIN y
-     su nueva clave; si el PIN es válido, se cambia la clave y el PIN queda usado.
+     su nueva clave; si el PIN es válido, se cambia la clave, el PIN queda
+     usado y se cierran todas las sesiones abiertas de la cuenta.
 
 La lógica vive aquí, y no en la vista, para que la vista solo reciba la
 petición y responda, y para poder probar estas reglas por separado.
@@ -24,6 +25,8 @@ from django.template.loader import render_to_string
 from django.utils import timezone
 
 from usuarios.models import CodigoRecuperacion, Usuario
+
+from .tokens import revocar_sesiones
 
 logger = logging.getLogger(__name__)
 
@@ -131,6 +134,10 @@ def confirmar_recuperacion(correo, pin, clave_nueva):
     la vista responde el MISMO mensaje, para no revelar si el correo existe
     ni por qué falló el PIN.
 
+    Al cambiar la clave se cierran TODAS las sesiones de la cuenta: si
+    alguien conocía la clave anterior y había iniciado sesión, pierde el
+    acceso de inmediato.
+
     El PIN se rechaza si:
       - el correo no corresponde a una cuenta activa;
       - no hay un código disponible: no se solicitó, ya se usó, venció
@@ -178,5 +185,10 @@ def confirmar_recuperacion(correo, pin, clave_nueva):
         usuario.save(update_fields=["password"])
         codigo.usado = True
         codigo.save(update_fields=["usado"])
+
+        # Paso 6: cerrar las sesiones abiertas con la clave anterior.
+        # Los tokens de renovación van a la lista negra; los de acceso ya
+        # dejaron de servir porque la clave cambió (CHECK_REVOKE_TOKEN).
+        revocar_sesiones(usuario)
 
     return True

@@ -143,13 +143,15 @@ class SolicitarPinView(APIView):
 
 class ConfirmarPinView(APIView):
     """
-    POST /api/auth/confirmar-pin/   (HU-07)
-
     Paso 2 de la recuperación de clave: verifica el PIN que llegó por correo
     y, si es válido, cambia la clave. El PIN queda usado y no sirve otra vez.
 
+    Al cambiar la clave se cierran todas las sesiones abiertas de la cuenta,
+    en cualquier dispositivo: sus tokens dejan de servir de inmediato.
+
     Respuestas:
-      - 200 OK: la clave se cambió; el usuario ya puede iniciar sesión con ella.
+      - 200 OK: la clave se cambió y se cerraron las sesiones anteriores; el
+                usuario ya puede iniciar sesión con la nueva clave.
       - 400 Bad Request:
           * datos con formato inválido (PIN que no son 6 dígitos, clave débil,
             claves que no coinciden): error en el campo correspondiente;
@@ -198,9 +200,12 @@ class LogoutView(APIView):
       - 401 Unauthorized: el token no sirve: mal formado, vencido, ya
                           cerrado o es un token de acceso.
 
-    El token de acceso NO se puede invalidar: es un JWT sin estado y el
-    servidor no guarda una lista de ellos. Por eso dura poco (30 minutos,
-    SIMPLE_JWT en settings.py) y el front-end debe borrarlo al cerrar sesión.
+        
+    El token de acceso de esta sesión NO se puede invalidar uno por uno: es
+    un JWT sin estado y el servidor no guarda una lista de ellos. Por eso
+    dura poco (30 minutos, SIMPLE_JWT en settings.py) y el front-end debe
+    borrarlo al cerrar sesión. (Al cambiar la clave, en cambio, se invalidan
+    todos a la vez: ver autenticacion/tokens.py.)
 
     Se cierra SOLO la sesión de ese token: si el usuario inició sesión en
     otro dispositivo, esa otra sesión sigue abierta.
