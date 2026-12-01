@@ -2,8 +2,8 @@
 Vistas (endpoints) del proceso de revisión y arbitraje.
 
 Cada vista solo recibe la petición, revisa permisos y responde. Las reglas
-de negocio están en asignacion.py y reglas.py, para poder probarlas y
-reutilizarlas sin pasar por HTTP.
+de negocio están en asignacion.py, evaluacion.py y reglas.py, para poder
+probarlas y reutilizarlas sin pasar por HTTP.
 """
 
 import logging
@@ -124,9 +124,7 @@ class JuradosArticuloView(APIView):
             pk, serializer.validated_data["evaluadores"], request.user
         )
         return Response(resultado, status=status.HTTP_200_OK)
-
-
-# ===========================================================================
+    # ===========================================================================
 # HU-27: BANDEJA DEL JURADO
 # ===========================================================================
 class RevisionesDelJuradoMixin:
@@ -268,8 +266,11 @@ class RegistrarEvaluacionView(APIView):
 
     Respuestas:
       - 200 OK:           la revisión COMPLETADA, con sus puntajes, el total y
-                          el conteo del veredicto; al completarse las tres
-                          revisiones, incluye el veredicto y estado final.
+                          "veredicto": el conteo de evaluaciones y, con la
+                          tercera, la mayoría (HU-29):
+                            {"listo_para_veredicto": true, "evaluaciones_completadas": 3,
+                             "evaluaciones_requeridas": 3, "aceptaciones": 2,
+                             "veredicto": "APROBADO", "estado_articulo": "APROBADO"}
       - 400 Bad Request:  datos con formato inválido (error en el campo); o
                           la rúbrica incompleta, un criterio ajeno, un puntaje
                           mayor al máximo, la revisión ya completada, el
