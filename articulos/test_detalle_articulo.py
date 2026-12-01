@@ -112,7 +112,7 @@ class DetalleArticuloTests(APITestCase):
             {
                 "id", "titulo", "linea_tematica", "estado", "estado_nombre",
                 "conferencia", "fecha_postulacion", "autor_responsable",
-                "resumen", "palabras_clave", "coautores", "pdf",
+                "resumen", "palabras_clave", "coautores", "pdf", "retroalimentacion",
             },
         )
         self.assertEqual(respuesta.data["resumen"], "Resumen completo del artículo.")

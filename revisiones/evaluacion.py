@@ -1,5 +1,5 @@
 """
-Registro de la evaluación del jurado (HU-28).
+Registro de la evaluación del jurado (HU-28) y veredicto automático (HU-29).
 
 Cuando el jurado envía su evaluación, en una sola transacción:
   1. Se busca la revisión SOLO entre las del jurado del token: la de otro
@@ -15,8 +15,10 @@ Cuando el jurado envía su evaluación, en una sola transacción:
      ajeno y cada puntaje entre 0 y su máximo (400). Si algo falla, no se
      guarda nada.
   5. Se guardan las calificaciones, la revisión pasa a COMPLETADA con su
-     decisión, comentarios y fecha de entrega, y se llama al punto de
-     conexión con la HU-29 (verificar_consolidacion_veredicto).
+     decisión, comentarios y fecha de entrega.
+  6. Con la tercera evaluación, se decide el veredicto por mayoría (HU-29):
+     el artículo pasa a APROBADO o RECHAZADO y queda la fila en el historial.
+     Si algo falla, se revierte TODO, también la evaluación.
 """
 
 from django.db import transaction
@@ -29,26 +31,91 @@ from .excepciones import EvaluacionInvalida, EvaluacionNoDisponible
 from .models import Calificacion, Revision
 from .reglas import JURADOS_POR_ARTICULO
 
+# Mayoría simple de la terna: 2 de 3.
+MAYORIA_PARA_APROBAR = JURADOS_POR_ARTICULO // 2 + 1
+
+
+# ===========================================================================
+# HU-29: VEREDICTO AUTOMÁTICO
+# ===========================================================================
+def decidir_por_mayoria(decisiones):
+    """
+    Veredicto a partir de las decisiones de los jurados (HU-29.1a).
+
+    Regla: con 2 o más ACEPTADO, el artículo queda APROBADO; si no, RECHAZADO.
+      3-0 y 2-1 -> APROBADO      1-2 y 0-3 -> RECHAZADO
+
+    Traduce el voto del jurado (Revision: ACEPTADO / RECHAZADO) al estado del
+    artículo (Articulo: APROBADO / RECHAZADO). Es una función pura: no toca
+    la base de datos, así que cada escenario se prueba directamente.
+
+    Devuelve (estado_del_articulo, cantidad_de_aceptaciones).
+    """
+    aceptaciones = sum(1 for decision in decisiones if decision == Revision.Decision.ACEPTADO)
+    if aceptaciones >= MAYORIA_PARA_APROBAR:
+        return Articulo.Estado.APROBADO, aceptaciones
+    return Articulo.Estado.RECHAZADO, aceptaciones
+
 
 def verificar_consolidacion_veredicto(articulo, usuario):
     """
-    Punto de conexión con el veredicto automático (HU-28.1c -> HU-29).
+    Cuenta las evaluaciones y, con las 3 completas, aplica el veredicto (HU-29).
 
-    Se llama dentro de la transacción de la evaluación, con la fila del
-    artículo bloqueada: el conteo de revisiones completadas es exacto aunque
-    varios jurados entreguen a la vez.
+    Se llama desde registrar_evaluacion() con la fila del artículo YA
+    bloqueada, así que el conteo es exacto aunque varios jurados entreguen a
+    la vez. Igual vuelve a bloquearla: si se llama desde otro lugar (una
+    prueba, la consola), también es seguro.
 
-    La HU-29 agrega aquí el cálculo del veredicto por mayoría (2 de 3) y el
-    cambio de estado del artículo cuando "listo_para_veredicto" es True.
+    El cambio de estado se aplica UNA sola vez y SOLO desde EN_REVISION: si
+    el artículo ya tiene veredicto, devuelve el resultado sin otra fila en el
+    historial. "usuario" es el jurado que entregó la última evaluación: queda
+    como responsable del cambio en el historial (no se muestra al autor).
+
+    Devuelve:
+      {"listo_para_veredicto": bool, "evaluaciones_completadas": n,
+       "evaluaciones_requeridas": 3, "aceptaciones": n | None,
+       "veredicto": "APROBADO" | "RECHAZADO" | None, "estado_articulo": "..."}
     """
-    completadas = articulo.revisiones.filter(estado=Revision.Estado.COMPLETADA).count()
-    return {
-        "listo_para_veredicto": completadas >= JURADOS_POR_ARTICULO,
-        "evaluaciones_completadas": completadas,
-        "evaluaciones_requeridas": JURADOS_POR_ARTICULO,
-    }
+    with transaction.atomic():
+        # Paso 1: el estado más reciente del artículo, bloqueado.
+        articulo = Articulo.objects.select_for_update().get(pk=articulo.pk)
 
+        # Paso 2: las decisiones de las revisiones completadas. La restricción
+        # uk_revision_articulo_revisor garantiza que son de jurados distintos.
+        decisiones = list(
+            articulo.revisiones.filter(estado=Revision.Estado.COMPLETADA)
+            .values_list("decision", flat=True)
+        )
+        resultado = {
+            "listo_para_veredicto": len(decisiones) >= JURADOS_POR_ARTICULO,
+            "evaluaciones_completadas": len(decisiones),
+            "evaluaciones_requeridas": JURADOS_POR_ARTICULO,
+            "aceptaciones": None,
+            "veredicto": None,
+            "estado_articulo": articulo.estado,
+        }
+        if not resultado["listo_para_veredicto"]:
+            return resultado
 
+        # Paso 3: la mayoría decide.
+        veredicto, aceptaciones = decidir_por_mayoria(decisiones)
+        resultado.update(aceptaciones=aceptaciones, veredicto=veredicto)
+
+        # Paso 4: aplicarlo una sola vez, con su fila en el historial.
+        if articulo.estado == Articulo.Estado.EN_REVISION:
+            articulo.cambiar_estado(
+                veredicto,
+                usuario,
+                observacion=(
+                    f"Veredicto automático por mayoría: {aceptaciones} de "
+                    f"{len(decisiones)} jurados aceptaron el artículo."
+                ),
+            )
+        resultado["estado_articulo"] = articulo.estado
+    return resultado
+# ===========================================================================
+# HU-28: REGISTRO DE LA EVALUACIÓN
+# ===========================================================================
 def validar_rubrica(criterios, calificaciones):
     """
     Revisa que las calificaciones cubran exactamente la rúbrica (HU-28.1b, 400 si no).
@@ -141,7 +208,7 @@ def registrar_evaluacion(revision_id, usuario, datos):
         revision.fecha_entrega = timezone.now()
         revision.save(update_fields=["estado", "decision", "comentarios", "fecha_entrega"])
 
-        # Paso 6: punto de conexión con el veredicto (HU-29).
+        # Paso 6: con la tercera evaluación, el veredicto por mayoría (HU-29).
         veredicto = verificar_consolidacion_veredicto(articulo, usuario)
 
     return {
