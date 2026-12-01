@@ -8,7 +8,8 @@ Contenido:
   - ArticuloResumenSerializer: una fila de los listados de artículos (HU-17).
   - ArticuloCatalogoSerializer: una fila del catálogo, con su autor (HU-18).
   - SubirVersionInicialSerializer y VersionArticuloSerializer: PDF inicial (HU-16).
-  - ArticuloDetalleSerializer: ficha completa del artículo con su PDF (HU-19).
+  - ArticuloDetalleSerializer: ficha completa del artículo con su PDF (HU-19)
+    y, con veredicto, la retroalimentación anónima de los jurados (HU-29).
   - EditarArticuloSerializer: modificar el artículo propio (HU-20).
   - DeshabilitarArticuloSerializer y DeshabilitacionSerializer: retiro por el comité (HU-21).
 """
@@ -16,13 +17,15 @@ Contenido:
 import logging
 
 from django.db import transaction
+from django.utils import timezone
 from rest_framework import serializers
 
 from conferencias.models import Conferencia
 from core.models import LineaTematica
 from core.serializers import LineaTematicaSerializer
-from usuarios.models import Usuario
 from revisiones.models import Revision
+from revisiones.reglas import JURADOS_POR_ARTICULO
+from usuarios.models import Usuario
 
 from .almacenamiento import VIGENCIA_URL_FIRMADA_SEGUNDOS, crear_url_firmada_pdf
 from .excepciones import PostulacionCerrada
@@ -270,8 +273,6 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
         datos = super().to_representation(instance)
         datos["linea_tematica"] = LineaTematicaSerializer(instance.linea_tematica).data
         return datos
-
-
 # ===========================================================================
 # HU-17: LISTADOS DE ARTÍCULOS
 # ===========================================================================
@@ -411,7 +412,6 @@ class HistorialVersionSerializer(VersionArticuloSerializer):
 
     def get_vence_en_segundos(self, version):
         return VIGENCIA_URL_FIRMADA_SEGUNDOS if self.get_url(version) else None
-
 # ===========================================================================
 # HU-19: DETALLE DEL ARTÍCULO
 # ===========================================================================
@@ -426,13 +426,22 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
       - coautores: los firmantes en su orden de firma (HU-15);
       - pdf: la versión más reciente del PDF, con un enlace firmado y
         temporal para abrirlo (criterio 2), o null si aún no tiene PDF.
-      - retroalimentacion: el veredicto, las decisiones, comentarios,
-        fechas y puntajes de las tres evaluaciones, una vez dictaminado (HU-29).
+      - retroalimentacion: con veredicto, las 3 evaluaciones ANÓNIMAS
+        (HU-29.1b); null mientras el artículo no tiene veredicto.
 
     Formato de "pdf" (la versión de la HU-16 más su enlace):
       {"id": 3, "articulo": 7, "tipo": "INICIAL", "tipo_nombre": "Inicial",
        "numero": 1, "fecha_subida": "...",
        "url": "https://...?token=...", "vence_en_segundos": 900}
+
+    Formato de "retroalimentacion":
+      {"veredicto": "APROBADO", "veredicto_nombre": "Aprobado", "aceptaciones": 2,
+       "evaluaciones": [
+         {"jurado": "Jurado 1", "decision": "ACEPTADO", "decision_nombre": "Aceptado",
+          "comentarios": "...", "fecha_entrega": "...-05:00",
+          "puntaje_total": 45, "puntaje_maximo_total": 50,
+          "calificaciones": [{"criterio": "Originalidad", "puntaje": 18, "puntaje_maximo": 20}]},
+         ...]}
 
     La ruta del bucket (ruta_pdf) nunca sale en la respuesta: solo el enlace
     firmado, que vence.
@@ -449,36 +458,54 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         read_only_fields = fields
 
     def get_retroalimentacion(self, articulo):
-        """Entrega las tres evaluaciones finalizadas después del veredicto."""
+        """
+        Las evaluaciones de los jurados, anónimas, una vez hay veredicto (HU-29.1b).
+
+          - null mientras el artículo no está APROBADO ni RECHAZADO: nadie ve
+            evaluaciones a medias.
+          - Cada evaluación sale como "Jurado 1", "Jurado 2" y "Jurado 3", en
+            el orden de asignación. Nunca sale QUIÉN evaluó: ni id, ni nombre,
+            ni correo (revisión por pares ciega).
+
+        Usa las revisiones y calificaciones precargadas por la vista
+        (prefetch_related): no hace consultas adicionales.
+        """
         if articulo.estado not in (Articulo.Estado.APROBADO, Articulo.Estado.RECHAZADO):
             return None
-
-        revisiones = [
-            revision
-            for revision in articulo.revisiones.all()
-            if revision.estado == Revision.Estado.COMPLETADA
-        ]
-        if len(revisiones) != 3 or len({r.revisor_id for r in revisiones}) != 3:
+        revisiones = [r for r in articulo.revisiones.all() if r.completada]
+        if len(revisiones) < JURADOS_POR_ARTICULO:
             return None
 
         return {
             "veredicto": articulo.estado,
+            "veredicto_nombre": articulo.get_estado_display(),
+            "aceptaciones": sum(1 for r in revisiones if r.decision == Revision.Decision.ACEPTADO),
             "evaluaciones": [
-                {
-                    "decision": revision.decision,
-                    "comentarios": revision.comentarios,
-                    "fecha_entrega": revision.fecha_entrega,
-                    "calificaciones": [
-                        {
-                            "criterio": calificacion.criterio.nombre,
-                            "puntaje": calificacion.puntaje,
-                            "puntaje_maximo": calificacion.criterio.puntaje_maximo,
-                        }
-                        for calificacion in revision.calificaciones.all()
-                    ],
-                }
-                for revision in revisiones
+                self._evaluacion_anonima(numero, revision)
+                for numero, revision in enumerate(revisiones, start=1)
             ],
+        }
+
+    @staticmethod
+    def _evaluacion_anonima(numero, revision):
+        """Una evaluación sin datos del jurado, con sus puntajes por criterio."""
+        calificaciones = [
+            {
+                "criterio": c.criterio.nombre,
+                "puntaje": c.puntaje,
+                "puntaje_maximo": c.criterio.puntaje_maximo,
+            }
+            for c in revision.calificaciones.all()
+        ]
+        return {
+            "jurado": f"Jurado {numero}",
+            "decision": revision.decision,
+            "decision_nombre": revision.get_decision_display(),
+            "comentarios": revision.comentarios,
+            "fecha_entrega": timezone.localtime(revision.fecha_entrega),
+            "puntaje_total": sum(c["puntaje"] for c in calificaciones),
+            "puntaje_maximo_total": sum(c["puntaje_maximo"] for c in calificaciones),
+            "calificaciones": calificaciones,
         }
 
     def get_pdf(self, articulo):

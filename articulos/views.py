@@ -25,7 +25,7 @@ from core.paginacion import PaginacionEstandar
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
 
-from .almacenamiento import eliminar_pdf_articulo, subir_pdf_articulo
+from .almacenamiento import crear_urls_firmadas_pdf, eliminar_pdf_articulo, subir_pdf_articulo
 from .excepciones import (
     AlmacenamientoNoDisponible,
     ArticuloNoEditable,
@@ -50,8 +50,6 @@ from .serializers import (
     VersionArticuloSerializer,
     guardar_coautores,
 )
-
-from .almacenamiento import crear_urls_firmadas_pdf, eliminar_pdf_articulo, subir_pdf_articulo
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +196,6 @@ class CoautoresArticuloView(generics.GenericAPIView):
             guardar_coautores(articulo, serializer.validated_data["coautores"])
 
         return self.respuesta(articulo)
-
 
 class MisArticulosView(generics.ListAPIView):
     """
@@ -429,7 +426,6 @@ def borrar_pdf_huerfano(ruta):
     except Exception:
         logger.exception("No se pudo borrar el PDF huérfano %s.", ruta)
 
-
 class ArticuloDetalleView(generics.RetrieveUpdateAPIView):
     """
     GET, PUT y PATCH /api/articulos/{id}/   (HU-19 y HU-20)
@@ -457,7 +453,8 @@ class ArticuloDetalleView(generics.RetrieveUpdateAPIView):
 
     # El artículo, su línea temática, su autor y su edición llegan en UNA
     # consulta (select_related, con JOIN). Los coautores y las versiones
-    # suman una consulta cada uno, sin importar cuántos haya.
+    # suman una consulta cada uno, sin importar cuántos haya. Las revisiones,
+    # sus calificaciones y criterios (retroalimentación de la HU-29) suman 3.
     queryset = Articulo.objects.select_related(
         "linea_tematica", "autor_responsable", "conferencia"
     ).prefetch_related("revisiones__calificaciones__criterio")
