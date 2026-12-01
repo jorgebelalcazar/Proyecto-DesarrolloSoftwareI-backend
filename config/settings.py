@@ -180,9 +180,6 @@ REST_FRAMEWORK = {
     ],
 }
 
-# ---------------------------------------------------------------------------
-# Tokens JWT (HU-03.1)
-# ---------------------------------------------------------------------------
 SIMPLE_JWT = {
     # Token de acceso: acompaña cada petición. Dura poco para limitar el daño
     # si alguien lo roba.
@@ -191,6 +188,11 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
     # Prefijo del encabezado: "Authorization: Bearer <token>".
     "AUTH_HEADER_TYPES": ("Bearer",),
+    # Revocación por cambio de clave (HU-07): cada token lleva una huella de
+    # la clave del usuario, y en cada petición se compara con la clave actual.
+    # Si la clave cambió (PIN de recuperación, changepassword...), todos los
+    # tokens de acceso emitidos antes dejan de servir de inmediato.
+    "CHECK_REVOKE_TOKEN": True,
 }
 
 # ---------------------------------------------------------------------------
