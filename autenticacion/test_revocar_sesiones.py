@@ -92,8 +92,10 @@ class CerrarSesionesAlRecuperarClaveTests(APITestCase):
     def test_un_pin_erroneo_no_cierra_las_sesiones(self):
         self.confirmar_pin(pin="000000")
 
-        self.assertEqual(self.renovar(self.computador).status_code, status.HTTP_200_OK)
+        # Primero la lista negra: al renovar, la rotación (HU-03) sí pone en
+        # ella el refresh usado, y eso no tiene que ver con el PIN.
         self.assertFalse(BlacklistedToken.objects.exists())
+        self.assertEqual(self.renovar(self.computador).status_code, status.HTTP_200_OK)
 
     def test_no_toca_las_sesiones_de_otro_usuario(self):
         luis = crear_usuario("luis@correo.com")

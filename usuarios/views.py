@@ -9,6 +9,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics
 from rest_framework.permissions import AllowAny
 
+from core.limites import LimitarIntentosMixin
 from core.paginacion import PaginacionEstandar
 
 from .excepciones import BajaNoPermitida
@@ -32,7 +33,7 @@ from .serializers import (
 ROLES_GESTION = (Rol.Nombre.ADMIN, Rol.Nombre.COMITE)
 
 
-class RegistroAutorView(generics.CreateAPIView):
+class RegistroAutorView(LimitarIntentosMixin, generics.CreateAPIView):
     """
     POST /api/usuarios/registro-autor/   (HU-01)
 
@@ -47,6 +48,8 @@ class RegistroAutorView(generics.CreateAPIView):
       - 400 Bad Request: datos inválidos; devuelve los errores por campo.
                          Sin CAPTCHA o con un CAPTCHA inválido, el error
                          llega solo en "captcha".
+      - 429 Too Many Requests: demasiados registros desde la misma IP
+                         (límite "registro", core/limites.py).
       - 503 Service Unavailable: Google no respondió al verificar el CAPTCHA.
     """
 
@@ -57,6 +60,9 @@ class RegistroAutorView(generics.CreateAPIView):
 
     # Endpoint público: quien se registra todavía no tiene cuenta.
     permission_classes = [AllowAny]
+
+    # Límite por IP: frena la creación de cuentas falsas en masa.
+    throttle_scope = "registro"
 
     # No se autentica a nadie en esta ruta; una sesión abierta no interfiere.
     authentication_classes = []
