@@ -248,7 +248,8 @@ class GestionUsuarioView(generics.RetrieveUpdateDestroyAPIView):
 
     def perform_destroy(self, usuario):
         """
-        Desactiva la cuenta en lugar de borrarla (HU-12.1).
+        Desactiva la cuenta en lugar de borrarla (HU-12.1) y cierra todas
+        sus sesiones (sus tokens de renovación van a la lista negra).
 
         DRF llama a este método desde DELETE, después de buscar al usuario y
         de revisar los permisos. Por defecto ejecutaría usuario.delete(),
