@@ -25,7 +25,8 @@ from core.models import LineaTematica
 from core.serializers import LineaTematicaSerializer
 from revisiones.models import Revision
 from revisiones.reglas import JURADOS_POR_ARTICULO
-from usuarios.models import Usuario
+from usuarios.models import Rol, Usuario
+from usuarios.permisos import obtener_rol_activo
 
 from .almacenamiento import VIGENCIA_URL_FIRMADA_SEGUNDOS, crear_url_firmada_pdf
 from .excepciones import PostulacionCerrada
@@ -428,6 +429,19 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         temporal para abrirlo (criterio 2), o null si aún no tiene PDF.
       - retroalimentacion: con veredicto, las 3 evaluaciones ANÓNIMAS
         (HU-29.1b); null mientras el artículo no tiene veredicto.
+      - habilitado, motivo_deshabilitacion y fecha_deshabilitacion (HU-21).
+      - acciones: qué botones puede mostrar el front-end para QUIEN consulta,
+        calculado con las mismas reglas que aplica el back al ejecutarlas.
+
+    Formato de "acciones":
+      {"puede_editar": false,
+       "motivo_no_editable": "El plazo de postulación de ... venció el ...",
+       "puede_deshabilitar": false}
+      - puede_editar: modificar metadatos (HU-20), coautores (HU-15) y subir
+        una versión del PDF (HU-23). Solo el autor responsable, con el rol
+        activo AUTOR, mientras el artículo esté habilitado y el plazo abierto.
+      - motivo_no_editable: por qué no puede editar, o null si puede.
+      - puede_deshabilitar: rol activo COMITE y el artículo aún habilitado (HU-21).
 
     Formato de "pdf" (la versión de la HU-16 más su enlace):
       {"id": 3, "articulo": 7, "tipo": "INICIAL", "tipo_nombre": "Inicial",
@@ -450,12 +464,45 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
     coautores = CoautorSerializer(many=True, read_only=True)
     pdf = serializers.SerializerMethodField()
     retroalimentacion = serializers.SerializerMethodField()
+    acciones = serializers.SerializerMethodField()
 
     class Meta(ArticuloCatalogoSerializer.Meta):
         fields = ArticuloCatalogoSerializer.Meta.fields + [
             "resumen", "palabras_clave", "coautores", "pdf", "retroalimentacion",
+            "habilitado", "motivo_deshabilitacion", "fecha_deshabilitacion", "acciones",
         ]
         read_only_fields = fields
+
+    def get_acciones(self, articulo):
+        """
+        Qué puede hacer con este artículo el usuario que lo consulta.
+
+        Reutiliza las MISMAS reglas que validan las operaciones:
+          - Articulo.motivo_no_editable() (deshabilitado o plazo vencido), la
+            que revisan la HU-15, la HU-20 y la HU-23 antes de modificar;
+          - el rol activo (obtener_rol_activo, HU-04) y el autor responsable,
+            como EsAutorResponsable y PuedeVerArticulo.
+        Así el botón que muestra el front-end nunca contradice la respuesta
+        que daría el back al presionarlo.
+        """
+        request = self.context.get("request")
+        rol = obtener_rol_activo(request) if request else None
+        es_su_autor = (
+            rol == Rol.Nombre.AUTOR and articulo.autor_responsable_id == request.user.id
+        )
+
+        if es_su_autor:
+            motivo = articulo.motivo_no_editable()
+        else:
+            motivo = "Solo el autor responsable puede modificar el artículo."
+
+        return {
+            "puede_editar": motivo is None,
+            "motivo_no_editable": motivo,
+            "puede_deshabilitar": (
+                rol == Rol.Nombre.COMITE and articulo.estado != Articulo.Estado.DESHABILITADO
+            ),
+        }
 
     def get_retroalimentacion(self, articulo):
         """
