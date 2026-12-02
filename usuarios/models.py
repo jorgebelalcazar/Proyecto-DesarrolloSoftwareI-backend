@@ -307,6 +307,9 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
           - no puede iniciar sesión (authenticate revisa is_active);
           - pierde el acceso aunque ya tuviera tokens: Simple JWT revisa
             is_active en cada petición y al renovar el token;
+          - queda con todas sus sesiones cerradas: sus tokens de renovación
+            van a la lista negra. Así, si algún día se reactiva la cuenta,
+            esas sesiones viejas NO reviven: tendrá que iniciar sesión otra vez;
           - no puede recuperar la clave (HU-06 y HU-07 buscan cuentas activas);
           - deja de aparecer en el directorio para los autores (HU-08).
 
@@ -324,6 +327,15 @@ class Usuario(AbstractBaseUser, PermissionsMixin):
             self.activo = False
             self.fecha_desactivacion = timezone.now()
             self.save(update_fields=["activo", "fecha_desactivacion"])
+
+            # Paso 3: cerrar sus sesiones, en la misma transacción: si la baja
+            # se deshace, las sesiones tampoco se cierran.
+            # Importación diferida: la app autenticacion depende de usuarios
+            # (sus modelos); importarla al inicio de este archivo crearía una
+            # dependencia en los dos sentidos al cargar los modelos.
+            from autenticacion.tokens import revocar_sesiones
+
+            revocar_sesiones(self)
 
 
 # ---------------------------------------------------------------------------
