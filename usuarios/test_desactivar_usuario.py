@@ -12,6 +12,8 @@ Cubren:
     un Administrador activo.
   - HU-12.QA: después de la baja la cuenta no puede iniciar sesión, y sus
     tokens anteriores dejan de servir.
+  - Sesiones: la baja pone en la lista negra sus tokens de renovación, para
+    que no revivan si la cuenta se reactiva.
 """
 
 from datetime import timedelta
@@ -21,6 +23,7 @@ from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import MENSAJE_ULTIMO_ADMIN_BAJA, Rol, SinAdministradorActivo, Usuario
@@ -252,3 +255,59 @@ class AccesoDespuesDeLaBajaTests(APITestCase):
         )
 
         self.assertEqual(respuesta.status_code, status.HTTP_401_UNAUTHORIZED)
+
+class SesionesCerradasAlDesactivarTests(APITestCase):
+    """La baja cierra todas las sesiones de la cuenta (autenticacion/tokens.py)."""
+
+    def setUp(self):
+        self.admin = crear_usuario("admin@ejemplo.com", "Ana", Rol.Nombre.ADMIN)
+        self.autor = crear_usuario("autor@ejemplo.com", "Andrés", Rol.Nombre.AUTOR)
+        # El autor inició sesión en dos dispositivos antes de la baja.
+        self.computador = RefreshToken.for_user(self.autor)
+        self.celular = RefreshToken.for_user(self.autor)
+
+    def dar_de_baja(self, usuario):
+        self.client.force_authenticate(user=self.admin)
+        respuesta = self.client.delete(reverse("usuarios:gestion", args=[usuario.pk]))
+        self.client.force_authenticate(user=None)
+        return respuesta
+
+    def renovar(self, refresh):
+        return self.client.post(reverse("autenticacion:refresh"), {"refresh": str(refresh)}, format="json")
+
+    def revocados(self):
+        return set(BlacklistedToken.objects.values_list("token__jti", flat=True))
+
+    def test_la_baja_pone_sus_sesiones_en_la_lista_negra(self):
+        self.assertEqual(self.dar_de_baja(self.autor).status_code, status.HTTP_204_NO_CONTENT)
+
+        self.assertEqual(self.revocados(), {self.computador["jti"], self.celular["jti"]})
+
+    def test_si_reactivan_la_cuenta_sus_sesiones_viejas_no_reviven(self):
+        self.dar_de_baja(self.autor)
+        # Reactivación manual (por ejemplo, desde el panel de administración).
+        Usuario.objects.filter(pk=self.autor.pk).update(activo=True, fecha_desactivacion=None)
+
+        # Las sesiones de antes de la baja siguen cerradas...
+        self.assertEqual(self.renovar(self.computador).status_code, status.HTTP_401_UNAUTHORIZED)
+        # ...y una sesión nueva sí funciona.
+        nueva = RefreshToken.for_user(Usuario.objects.get(pk=self.autor.pk))
+        self.assertEqual(self.renovar(nueva).status_code, status.HTTP_200_OK)
+
+    def test_si_la_baja_se_rechaza_no_se_cierran_sesiones(self):
+        sesion_admin = RefreshToken.for_user(self.admin)
+
+        # El único Administrador no se puede dar de baja.
+        with self.assertRaises(SinAdministradorActivo):
+            self.admin.desactivar()
+
+        self.assertNotIn(sesion_admin["jti"], self.revocados())
+        self.assertEqual(self.renovar(sesion_admin).status_code, status.HTTP_200_OK)
+
+    def test_no_toca_las_sesiones_de_otros_usuarios(self):
+        otro = crear_usuario("otro@ejemplo.com", "Beatriz", Rol.Nombre.AUTOR)
+        sesion_otro = RefreshToken.for_user(otro)
+
+        self.dar_de_baja(self.autor)
+
+        self.assertEqual(self.renovar(sesion_otro).status_code, status.HTTP_200_OK)
