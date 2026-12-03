@@ -53,6 +53,7 @@ class Articulo(models.Model):
         POSTULADO = "POSTULADO", "Postulado"
         EN_REVISION = "EN_REVISION", "En revisión"
         APROBADO = "APROBADO", "Aprobado"
+        CON_AVAL_PRESENTACION = "CON AVAL PARA PRESENTACIÓN", "Con aval para presentación"
         RECHAZADO = "RECHAZADO", "Rechazado"
         DESHABILITADO = "DESHABILITADO", "Deshabilitado"
 

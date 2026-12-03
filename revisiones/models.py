@@ -185,3 +185,49 @@ class Calificacion(models.Model):
 
     def __str__(self):
         return f"{self.criterio.nombre}: {self.puntaje}/{self.criterio.puntaje_maximo}"
+
+
+class Aval(models.Model):
+    """
+    Decisión de aval de presentación de un jurado sobre la versión corregida
+    de un artículo (tabla "aval", HU-31).
+
+    Con 2 o más avales ACEPTADO, el artículo pasa a estado
+    CON AVAL PARA PRESENTACIÓN.
+    """
+
+    class Decision(models.TextChoices):
+        ACEPTADO = "ACEPTADO", "Aceptado"
+        RECHAZADO = "RECHAZADO", "Rechazado"
+
+    articulo = models.ForeignKey(
+        Articulo,
+        on_delete=models.PROTECT,
+        related_name="avales",
+        verbose_name="artículo",
+    )
+    revisor = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.PROTECT,
+        related_name="avales",
+        verbose_name="jurado",
+    )
+    decision = models.CharField(
+        "decisión", max_length=20, choices=Decision.choices
+    )
+    comentarios = models.TextField("comentarios", blank=True, default="")
+    fecha_aval = models.DateTimeField("fecha de aval", auto_now_add=True)
+
+    class Meta:
+        db_table = "aval"
+        verbose_name = "aval de presentación"
+        verbose_name_plural = "avales de presentación"
+        ordering = ["articulo", "fecha_aval", "id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["articulo", "revisor"], name="uk_aval_articulo_revisor"
+            ),
+        ]
+
+    def __str__(self):
+        return f"Aval Artículo #{self.articulo_id} — jurado {self.revisor} ({self.get_decision_display()})"

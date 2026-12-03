@@ -29,6 +29,7 @@ from .asignacion import (
     datos_asignacion_manual,
 )
 from .evaluacion import registrar_evaluacion
+from .aval import registrar_aval_presentacion
 from .filters import RevisionFilter
 from .models import Revision
 from .serializers import (
@@ -307,10 +308,10 @@ class AvalPresentacionView(APIView):
     roles_permitidos = [Rol.Nombre.COMITE]
 
     def post(self, request, pk):
-        articulo = get_object_or_404(Articulo, pk=pk)
+        get_object_or_404(Articulo, pk=pk)
 
         es_jurado_asignado = Revision.objects.filter(
-            articulo=articulo,
+            articulo_id=pk,
             revisor=request.user,
         ).exists()
         if not es_jurado_asignado:
@@ -321,12 +322,7 @@ class AvalPresentacionView(APIView):
         serializer = AvalPresentacionSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
 
-        return Response(
-            {
-                "articulo_id": articulo.id,
-                "jurado_id": request.user.id,
-                "decision": serializer.validated_data["decision"],
-                "mensaje": "Acceso de jurado verificado correctamente.",
-            },
-            status=status.HTTP_200_OK,
+        resultado = registrar_aval_presentacion(
+            pk, request.user, serializer.validated_data
         )
+        return Response(resultado, status=status.HTTP_201_CREATED)
