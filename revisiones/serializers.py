@@ -228,3 +228,12 @@ class RegistrarEvaluacionSerializer(serializers.Serializer):
                 "No puede enviar criterios repetidos en la evaluación."
             )
         return items
+
+
+class AvalPresentacionSerializer(serializers.Serializer):
+    """Valida la decisión del jurado al avalar la versión corregida."""
+
+    DECISIONES_VALIDAS = ("ACEPTADO", "RECHAZADO")
+
+    decision = serializers.ChoiceField(choices=DECISIONES_VALIDAS)
+    comentarios = serializers.CharField(required=False, allow_blank=True, default="")
