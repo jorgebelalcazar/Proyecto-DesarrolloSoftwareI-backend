@@ -12,6 +12,7 @@ from .views import (
     CoautoresArticuloView,
     DeshabilitarArticuloView,
     MisArticulosView,
+    VersionCorregidaView,
     VersionesArticuloView,
 )
 
@@ -34,6 +35,13 @@ urlpatterns = [
     # GET y POST /api/articulos/{id}/versiones/   (HU-24, HU-16 y HU-23)
     # Historial de versiones del PDF; carga del PDF inicial y sus reemplazos.
     path("<int:pk>/versiones/", VersionesArticuloView.as_view(), name="versiones"),
+
+    # POST /api/articulos/{id}/version-corregida/ (HU-30).
+    path(
+        "<int:pk>/version-corregida/",
+        VersionCorregidaView.as_view(),
+        name="version-corregida",
+    ),
 
     # PATCH /api/articulos/{id}/deshabilitar/   (HU-21) Retiro por el comité.
     path("<int:pk>/deshabilitar/", DeshabilitarArticuloView.as_view(), name="deshabilitar"),

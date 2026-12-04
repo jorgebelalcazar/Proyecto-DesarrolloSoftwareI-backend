@@ -52,6 +52,14 @@ class VersionSimultanea(APIException):
     default_code = "version_simultanea"
 
 
+class VersionCorregidaNoPermitida(APIException):
+    """El artículo no está aceptado o venció el plazo de corrección (HU-30)."""
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "El artículo no puede recibir una versión corregida."
+    default_code = "version_corregida_no_permitida"
+
+
 class AlmacenamientoNoDisponible(APIException):
     """
     No se pudo guardar el archivo en Supabase Storage. Responde 503 (HU-16).
