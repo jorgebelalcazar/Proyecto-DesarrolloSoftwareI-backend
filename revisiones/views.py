@@ -12,6 +12,7 @@ from django.db.models import Case, IntegerField, Value, When
 from django.shortcuts import get_object_or_404
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -28,10 +29,12 @@ from .asignacion import (
     datos_asignacion_manual,
 )
 from .evaluacion import registrar_evaluacion
+from .aval import registrar_aval_presentacion
 from .filters import RevisionFilter
 from .models import Revision
 from .serializers import (
     AsignacionManualSerializer,
+    AvalPresentacionSerializer,
     RegistrarEvaluacionSerializer,
     RevisionBandejaSerializer,
     RevisionDetalleSerializer,
@@ -291,3 +294,35 @@ class RegistrarEvaluacionView(APIView):
         # Paso 2: reglas de la revisión, del plazo y de la rúbrica (400 o 404).
         resultado = registrar_evaluacion(pk, request.user, serializer.validated_data)
         return Response(resultado, status=status.HTTP_200_OK)
+
+
+class AvalPresentacionView(APIView):
+    """
+    POST /api/articulos/{id}/aval-presentacion/   (HU-31.1a y HU-31.1b)
+
+    Permite a un jurado originalmente asignado al artículo registrar su
+    decisión de aval para presentación. Bloquea con HTTP 403 a terceros.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def post(self, request, pk):
+        get_object_or_404(Articulo, pk=pk)
+
+        es_jurado_asignado = Revision.objects.filter(
+            articulo_id=pk,
+            revisor=request.user,
+        ).exists()
+        if not es_jurado_asignado:
+            raise PermissionDenied(
+                "No estás asignado como jurado de este artículo."
+            )
+
+        serializer = AvalPresentacionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        resultado = registrar_aval_presentacion(
+            pk, request.user, serializer.validated_data
+        )
+        return Response(resultado, status=status.HTTP_201_CREATED)
