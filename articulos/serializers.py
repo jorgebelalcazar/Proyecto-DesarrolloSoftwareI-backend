@@ -364,6 +364,10 @@ class SubirVersionInicialSerializer(serializers.Serializer):
         return validar_pdf(archivo)
 
 
+class SubirVersionCorregidaSerializer(SubirVersionInicialSerializer):
+    """Archivo PDF requerido para la versión corregida (HU-30)."""
+
+
 class VersionArticuloSerializer(serializers.ModelSerializer):
     """
     Versión registrada del artículo, para la respuesta (HU-16 y HU-23).
