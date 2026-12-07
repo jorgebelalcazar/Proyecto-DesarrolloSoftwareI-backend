@@ -32,7 +32,7 @@ from .excepciones import (
     DeshabilitacionNoPermitida,
     VersionSimultanea,
 )
-from .filters import ArticuloCatalogoFilter, ArticuloFilter
+from .filters import ArticuloCatalogoFilter, ArticuloFilter, OrdenEstable
 from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo
 from .permisos import EsAutorResponsable, PuedeVerArticulo
 from .serializers import (
@@ -70,14 +70,19 @@ class ArticulosView(generics.ListCreateAPIView):
         - ?linea_tematica=1
         - ?estado=POSTULADO
         - ?autor=5               id del autor responsable
-        - ?search=redes          texto parcial en título, resumen o palabras clave
+        - ?search=redes          texto parcial en título, resumen, palabras
+                                 clave, nombre del autor responsable o de un coautor
+        - ?ordering=titulo       orden: titulo, fecha_postulacion o estado
+                                 ("-" delante = descendente; por defecto,
+                                 -fecha_postulacion)
         - ?page=2&page_size=20
 
     Respuestas:
       - 200 OK:           GET; página de artículos (count, next, previous, results).
       - 201 Created:      POST; el artículo creado, con sus coautores.
       - 400 Bad Request:  POST con un campo inválido o la postulación cerrada;
-                          GET con un filtro de valor inexistente.
+                          GET con un filtro de valor inexistente o un
+                          ?ordering= que no está permitido.
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no corresponde a la operación.
     """
@@ -87,10 +92,24 @@ class ArticulosView(generics.ListCreateAPIView):
     # Rol activo por operación; lo revisa RequiereRolActivo.
     permission_classes = [RequiereRolActivo]
 
-    # Filtros exactos (HU-18.2) y búsqueda parcial por texto, sin importar mayúsculas.
-    filter_backends = [DjangoFilterBackend, SearchFilter]
+    # Filtros exactos (HU-18.2), búsqueda parcial por texto sin importar
+    # mayúsculas, y orden con desempate por id.
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrdenEstable]
     filterset_class = ArticuloCatalogoFilter
-    search_fields = ["titulo", "resumen", "palabras_clave"]
+
+    # Cada palabra buscada debe aparecer en ALGUNO de estos campos: "Ana Gómez"
+    # encuentra a quien tenga "Ana" en el nombre y "Gómez" en el apellido.
+    # Los coautores son varios por artículo; SearchFilter evita que un
+    # artículo salga repetido (usa EXISTS en lugar de un JOIN).
+    search_fields = [
+        "titulo", "resumen", "palabras_clave",
+        "autor_responsable__nombres", "autor_responsable__apellidos",
+        "coautores__nombre_completo",
+    ]
+
+    # Campos por los que se puede ordenar, y el orden por defecto.
+    ordering_fields = ["titulo", "fecha_postulacion", "estado"]
+    ordering = ["-fecha_postulacion"]
 
     @property
     def roles_permitidos(self):
