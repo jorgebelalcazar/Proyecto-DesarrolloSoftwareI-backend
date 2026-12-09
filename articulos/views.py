@@ -26,11 +26,17 @@ from core.paginacion import PaginacionEstandar
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
 
-from .almacenamiento import crear_urls_firmadas_pdf, eliminar_pdf_articulo, subir_pdf_articulo
+from .almacenamiento import (
+    crear_urls_firmadas_pdf,
+    eliminar_pdf_articulo,
+    subir_pdf_articulo,
+    subir_pdf_publicacion,
+)
 from .excepciones import (
     AlmacenamientoNoDisponible,
     ArticuloNoEditable,
     DeshabilitacionNoPermitida,
+    ErrorInternoPublicacion,
     VersionSimultanea,
     VersionCorregidaNoPermitida,
 )
@@ -43,6 +49,7 @@ from .serializers import (
     ArticuloResumenSerializer,
     CoautoresArticuloSerializer,
     CoautorSerializer,
+    CargarVersionFinalSerializer,
     CrearArticuloSerializer,
     DeshabilitacionSerializer,
     DeshabilitarArticuloSerializer,
@@ -607,6 +614,117 @@ class ArticuloDetalleView(generics.RetrieveUpdateAPIView):
         if motivo:
             raise ArticuloNoEditable(motivo)
         return super().update(request, *args, **kwargs)
+
+
+class VersionFinalView(generics.GenericAPIView):
+    """
+    POST /api/articulos/{id}/version-final/ (HU-32)
+
+    Guarda el PDF final y el formato de cesión en carpetas privadas separadas,
+    y registra sus dos rutas en una sola versión FINAL.
+
+    Requiere token JWT, rol activo AUTOR y ser el autor responsable.
+    Responde 201 al guardar, 400 ante datos o estado inválidos, 401 sin token,
+    403 sin permisos, 404 si no existe el artículo y 503 si falla Storage.
+    """
+
+    queryset = Articulo.objects.all()
+    parser_classes = [MultiPartParser]
+    permission_classes = [RequiereRolActivo, EsAutorResponsable]
+    roles_permitidos = [Rol.Nombre.AUTOR]
+    serializer_class = CargarVersionFinalSerializer
+    http_method_names = ["post", "options"]
+
+    def post(self, request, pk):
+        """Valida, sube ambos documentos y crea el registro de forma compensable."""
+        articulo = self.get_object()
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        pdf_final = serializer.validated_data["pdf_final"]
+        pdf_copyright = serializer.validated_data["pdf_copyright"]
+
+        ruta_final = None
+        ruta_copyright = None
+        try:
+            # El bloqueo impide dos versiones finales simultáneas del mismo artículo.
+            with transaction.atomic():
+                articulo = Articulo.objects.select_for_update().get(pk=pk)
+                if articulo.estado != Articulo.Estado.CON_AVAL_PRESENTACION:
+                    return Response(
+                        {"detail": "El artículo debe tener CON AVAL PARA PRESENTACIÓN."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+                if VersionArticulo.objects.filter(
+                    articulo=articulo, tipo=VersionArticulo.Tipo.FINAL
+                ).exists():
+                    return Response(
+                        {"detail": "La versión final de este artículo ya fue cargada."},
+                        status=status.HTTP_400_BAD_REQUEST,
+                    )
+
+                # Se guardan primero los objetos; si Storage falla, se compensan ambos.
+                try:
+                    ruta_final = subir_pdf_publicacion(pk, "final", pdf_final)
+                    ruta_copyright = subir_pdf_publicacion(pk, "copyright", pdf_copyright)
+                except Exception as error:
+                    raise AlmacenamientoNoDisponible() from error
+                ultimo_numero = articulo.versiones.aggregate(mayor=Max("numero"))["mayor"] or 0
+                numero = ultimo_numero + 1
+                version = VersionArticulo.objects.create(
+                    articulo=articulo,
+                    tipo=VersionArticulo.Tipo.FINAL,
+                    numero=numero,
+                    ruta_pdf=ruta_final,
+                    ruta_copyright=ruta_copyright,
+                    nombre_archivo=pdf_final.name,
+                    tamano_bytes=pdf_final.size,
+                    nombre_copyright=pdf_copyright.name,
+                    tamano_copyright_bytes=pdf_copyright.size,
+                )
+        except IntegrityError:
+            self._limpiar(ruta_final, ruta_copyright)
+            logger.exception("No se pudo registrar la versión final del artículo %s.", pk)
+            return Response(
+                {"detail": "La versión final ya fue registrada o hubo una carga simultánea."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        except AlmacenamientoNoDisponible:
+            self._limpiar(ruta_final, ruta_copyright)
+            logger.exception("Falló la carga de los documentos finales del artículo %s.", pk)
+            raise
+        except Exception as error:
+            self._limpiar(ruta_final, ruta_copyright)
+            logger.exception("Falló el registro de los documentos finales del artículo %s.", pk)
+            raise ErrorInternoPublicacion() from error
+
+        return Response(
+            {
+                "articulo": articulo.id,
+                "version": version.numero,
+                "tipo": version.tipo,
+                "pdf_final": {
+                    "nombre": version.nombre_archivo,
+                    "tamano_bytes": version.tamano_bytes,
+                },
+                "pdf_copyright": {
+                    "nombre": version.nombre_copyright,
+                    "tamano_bytes": version.tamano_copyright_bytes,
+                },
+                "fecha_subida": version.fecha_subida,
+            },
+            status=status.HTTP_201_CREATED,
+        )
+
+    @staticmethod
+    def _limpiar(*rutas):
+        """Borra objetos ya subidos si Storage o la base de datos falla."""
+        for ruta in rutas:
+            if not ruta:
+                continue
+            try:
+                eliminar_pdf_articulo(ruta)
+            except Exception:
+                logger.exception("No se pudo limpiar el objeto parcial %s.", ruta)
 
 
 class DeshabilitarArticuloView(generics.GenericAPIView):

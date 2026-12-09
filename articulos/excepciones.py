@@ -74,6 +74,14 @@ class AlmacenamientoNoDisponible(APIException):
     default_code = "almacenamiento_no_disponible"
 
 
+class ErrorInternoPublicacion(APIException):
+    """Error interno al registrar los documentos, sin revelar datos técnicos."""
+
+    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
+    default_detail = "No se pudieron registrar los documentos de publicación."
+    default_code = "error_registro_publicacion"
+
+
 class DeshabilitacionNoPermitida(APIException):
     """
     El artículo ya estaba deshabilitado. Responde 400 (HU-21).

@@ -628,6 +628,24 @@ class EditarArticuloSerializer(CrearArticuloSerializer):
 
 
 # ===========================================================================
+# HU-32: CARGAR LA VERSIÓN FINAL Y EL COPYRIGHT
+# ===========================================================================
+class CargarVersionFinalSerializer(serializers.Serializer):
+    """Valida los dos archivos obligatorios de la publicación oficial."""
+
+    pdf_final = serializers.FileField(required=True)
+    pdf_copyright = serializers.FileField(required=True)
+
+    def validate_pdf_final(self, archivo):
+        """Valida tipo, firma y tamaño del PDF final en el servidor."""
+        return validar_pdf(archivo)
+
+    def validate_pdf_copyright(self, archivo):
+        """Valida tipo, firma y tamaño del formato de cesión."""
+        return validar_pdf(archivo)
+
+
+# ===========================================================================
 # HU-21: DESHABILITAR UN ARTÍCULO (COMITÉ)
 # ===========================================================================
 # Longitud mínima del motivo (HU-21.2): evita motivos vacíos como "no" u "ok".
