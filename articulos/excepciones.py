@@ -65,6 +65,18 @@ class VersionCorregidaNoPermitida(APIException):
     default_detail = "El artículo no puede recibir una versión corregida."
     default_code = "version_corregida_no_permitida"
 
+class VersionFinalNoPermitida(APIException):
+    """
+    El artículo no puede recibir la versión final. Responde 400 (HU-32).
+
+    Casos: no está CON_AVAL_PRESENTACION, venció el límite de versión final
+    de su edición, o algún jurado ya registró su aval de publicación (HU-33).
+    El mensaje lo da Articulo.motivo_sin_version_final().
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "El artículo no puede recibir la versión final."
+    default_code = "version_final_no_permitida"
 
 class AlmacenamientoNoDisponible(APIException):
     """
@@ -78,15 +90,6 @@ class AlmacenamientoNoDisponible(APIException):
     status_code = status.HTTP_503_SERVICE_UNAVAILABLE
     default_detail = "El almacenamiento de archivos no está disponible. Intente más tarde."
     default_code = "almacenamiento_no_disponible"
-
-
-class ErrorInternoPublicacion(APIException):
-    """Error interno al registrar los documentos, sin revelar datos técnicos."""
-
-    status_code = status.HTTP_500_INTERNAL_SERVER_ERROR
-    default_detail = "No se pudieron registrar los documentos de publicación."
-    default_code = "error_registro_publicacion"
-
 
 class DeshabilitacionNoPermitida(APIException):
     """

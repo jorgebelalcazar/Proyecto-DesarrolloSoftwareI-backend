@@ -14,7 +14,6 @@ Variables del .env (ver .env.example):
   SUPABASE_STORAGE_BUCKET      nombre del bucket privado (por defecto "articulos")
 """
 
-import logging
 from uuid import uuid4
 
 from django.conf import settings
@@ -22,7 +21,6 @@ from django.core.exceptions import ImproperlyConfigured
 
 # Vigencia de los enlaces firmados para ver un PDF (HU-19): 15 minutos.
 VIGENCIA_URL_FIRMADA_SEGUNDOS = 15 * 60
-logger = logging.getLogger(__name__)
 
 
 def _bucket():
@@ -43,56 +41,31 @@ def _bucket():
     return cliente.storage.from_(settings.SUPABASE_STORAGE_BUCKET)
 
 
-def subir_pdf_articulo(articulo_id, archivo):
+def subir_pdf_articulo(articulo_id, archivo, carpeta=""):
     """
     Sube el PDF al bucket y devuelve su ruta dentro de él.
 
-    La ruta es "articulos/<id del artículo>/<uuid>.pdf". El nombre es un UUID
-    aleatorio y no el nombre original del archivo: así dos archivos nunca se
-    pisan, y un nombre malicioso (por ejemplo "../../otro.pdf") no puede
-    cambiar la carpeta de destino.
+    La ruta es "articulos/<id del artículo>/<uuid>.pdf". Con "carpeta", el
+    archivo va en una subcarpeta: la versión final (HU-32) usa "final" y el
+    formato de cesión de derechos usa "copyright":
+        "articulos/<id>/final/<uuid>.pdf" y "articulos/<id>/copyright/<uuid>.pdf"
+
+    El nombre es un UUID aleatorio y no el nombre original del archivo: así
+    dos archivos nunca se pisan, y un nombre malicioso (por ejemplo
+    "../../otro.pdf") no puede cambiar la carpeta de destino. La carpeta la
+    elige el código, nunca el usuario.
 
     "upsert": "false" hace que Supabase rechace la subida si la ruta ya
     existe, en lugar de reemplazar un archivo.
     """
-    ruta = f"articulos/{articulo_id}/{uuid4()}.pdf"
+    destino = f"articulos/{articulo_id}/{carpeta}/" if carpeta else f"articulos/{articulo_id}/"
+    ruta = f"{destino}{uuid4()}.pdf"
     archivo.seek(0)
     _bucket().upload(
         path=ruta,
         file=archivo.read(),
         file_options={"content-type": "application/pdf", "upsert": "false"},
     )
-    return ruta
-
-
-def subir_pdf_publicacion(articulo_id, tipo, archivo):
-    """
-    Sube un PDF final o de copyright a su carpeta privada y devuelve su ruta.
-
-    El nombre UUID evita colisiones y no usa el nombre original. Si la respuesta
-    de Storage falla de forma ambigua, intenta borrar la ruta que pudo alcanzar
-    a crearse antes de propagar el error a la vista.
-    """
-    carpetas = {"final": "final", "copyright": "copyright"}
-    if tipo not in carpetas:
-        raise ValueError("El tipo de documento de publicación no es válido.")
-
-    ruta = f"articulos/{articulo_id}/{carpetas[tipo]}/{uuid4()}.pdf"
-    archivo.seek(0)
-    bucket = _bucket()
-    try:
-        bucket.upload(
-            path=ruta,
-            file=archivo.read(),
-            file_options={"content-type": "application/pdf", "upsert": "false"},
-        )
-    except Exception:
-        # Ante una respuesta de red ambigua, limpia una posible carga parcial.
-        try:
-            bucket.remove([ruta])
-        except Exception:
-            logger.exception("No se pudo limpiar la carga parcial %s.", ruta)
-        raise
     return ruta
 
 
