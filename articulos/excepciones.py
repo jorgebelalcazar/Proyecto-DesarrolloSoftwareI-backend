@@ -53,7 +53,13 @@ class VersionSimultanea(APIException):
 
 
 class VersionCorregidaNoPermitida(APIException):
-    """El artículo no está aceptado o venció el plazo de corrección (HU-30)."""
+    """
+    El artículo no puede recibir la versión corregida. Responde 400 (HU-30).
+
+    Casos: no está APROBADO, venció el límite de corrección de su edición, o
+    algún jurado ya registró su aval de presentación (HU-31). El mensaje lo
+    da Articulo.motivo_sin_correccion().
+    """
 
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "El artículo no puede recibir una versión corregida."

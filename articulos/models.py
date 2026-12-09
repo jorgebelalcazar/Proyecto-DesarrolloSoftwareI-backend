@@ -18,20 +18,24 @@ from django.db.models import Q
 from django.utils import timezone
 
 
-def mensaje_plazo_vencido(conferencia):
+def mensaje_plazo_vencido(conferencia, etapa="postulación", limite=None):
     """
-    Mensaje para cuando ya pasó el límite de postulación de una edición.
+    Mensaje para cuando ya pasó uno de los límites de una edición.
 
-    Lo usan la postulación (HU-14) y la edición de coautores (HU-15), y lo
-    usará la edición del artículo (HU-20). La fecha se muestra en hora de
-    Colombia: "El plazo de postulación de Nexo 2027 venció el 15/03/2027 a las 23:59."
+    Por defecto habla del límite de postulación: lo usan la postulación
+    (HU-14), los coautores (HU-15) y la edición del artículo (HU-20). La
+    versión corregida (HU-30) lo usa con su propio límite:
+
+        mensaje_plazo_vencido(conferencia, "corrección", conferencia.limite_correccion)
+
+    La fecha se muestra en hora de Colombia:
+        "El plazo de corrección de Nexo 2027 venció el 15/05/2027 a las 23:59."
     """
-    limite = timezone.localtime(conferencia.limite_postulacion)
+    limite = timezone.localtime(limite or conferencia.limite_postulacion)
     return (
-        f"El plazo de postulación de {conferencia.nombre} venció el "
+        f"El plazo de {etapa} de {conferencia.nombre} venció el "
         f"{limite:%d/%m/%Y} a las {limite:%H:%M}."
     )
-
 
 class ArticuloYaDeshabilitado(Exception):
     """El artículo ya estaba deshabilitado: la deshabilitación no se repite (HU-21)."""
@@ -160,6 +164,40 @@ class Articulo(models.Model):
             return "El artículo está deshabilitado y ya no se puede modificar."
         if not self.conferencia.postulacion_abierta():
             return mensaje_plazo_vencido(self.conferencia)
+        return None
+
+    def motivo_sin_correccion(self):
+        """
+        Indica por qué el autor no puede subir la versión corregida, o None si sí puede (HU-30).
+
+        La versión corregida se recibe mientras:
+          1. el artículo esté APROBADO (criterio 1): no POSTULADO, EN_REVISION,
+             RECHAZADO, DESHABILITADO ni en una fase posterior;
+          2. no haya pasado el límite de corrección de SU edición (el instante
+             exacto del límite todavía cuenta);
+          3. ningún jurado haya registrado aún su aval de presentación (HU-31):
+             los 3 jurados deben avalar el MISMO archivo. Antes del primer aval
+             el autor puede subir otra corrección y la más reciente es la que
+             se revisa.
+
+        La usan la carga (POST /version-corregida/) y las acciones de la ficha
+        (HU-19): el botón del front-end y la respuesta del back siempre coinciden.
+        """
+        if self.estado != self.Estado.APROBADO:
+            return (
+                f"El artículo está {self.get_estado_display().upper()}: solo un artículo "
+                f"APROBADO puede recibir la versión corregida."
+            )
+        conferencia = self.conferencia
+        if timezone.now() > conferencia.limite_correccion:
+            return mensaje_plazo_vencido(conferencia, "corrección", conferencia.limite_correccion)
+        # "revisiones" y "avales" son las relaciones inversas de la app
+        # revisiones: así no hace falta importarla aquí.
+        if self.revisiones.filter(avales__isnull=False).exists():
+            return (
+                "Los jurados ya empezaron a dar su aval de presentación sobre la "
+                "versión corregida: ya no se puede reemplazar."
+            )
         return None
 
     def deshabilitar(self, usuario, motivo):
