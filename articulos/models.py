@@ -8,8 +8,9 @@ postulación de artículos:
   - autor_articulo:   coautores o firmantes del artículo (HU-15).
   - version_articulo: archivos PDF del artículo (HU-16).
 
-Más adelante se agrega, con su migración y en su historia de usuario:
-  - ruta_copyright de la versión final.
+La versión FINAL (HU-32) guarda, además del PDF de publicación, el formato
+de cesión de derechos de autor (ruta_copyright, nombre_copyright y
+tamano_copyright_bytes).
 """
 
 from django.conf import settings
@@ -200,6 +201,41 @@ class Articulo(models.Model):
             )
         return None
 
+    def motivo_sin_version_final(self):
+        """
+        Indica por qué el autor no puede subir la versión final, o None si sí puede (HU-32).
+
+        La versión final (PDF de publicación + copyright) se recibe mientras:
+          1. el artículo esté CON_AVAL_PRESENTACION (criterio 1);
+          2. no haya pasado el límite de versión final de SU edición (el
+             instante exacto del límite todavía cuenta). Al vencer, la HU-34
+             deja el artículo NO_SELECCIONADO;
+          3. ningún jurado haya registrado aún su aval de PUBLICACIÓN (HU-33):
+             los 3 jurados deben avalar los MISMOS documentos. Antes del primer
+             aval el autor puede volver a subirlos y la versión más reciente
+             es la que se revisa (igual que la versión corregida, HU-30).
+
+        La usan la carga (POST /version-final/) y las acciones de la ficha (HU-19).
+        """
+        if self.estado != self.Estado.CON_AVAL_PRESENTACION:
+            return (
+                f"El artículo está {self.get_estado_display().upper()}: solo un artículo "
+                f"CON AVAL PARA PRESENTACIÓN puede recibir la versión final."
+            )
+        conferencia = self.conferencia
+        if timezone.now() > conferencia.limite_version_final:
+            return mensaje_plazo_vencido(
+                conferencia, "versión final", conferencia.limite_version_final
+            )
+        # En esta fase ya hay avales de PRESENTACIÓN (HU-31): solo cuentan los de
+        # PUBLICACIÓN. Se usa el código del tipo para no importar la app revisiones.
+        if self.revisiones.filter(avales__tipo="PUBLICACION").exists():
+            return (
+                "Los jurados ya empezaron a dar su aval de publicación sobre la "
+                "versión final: ya no se puede reemplazar."
+            )
+        return None
+
     def deshabilitar(self, usuario, motivo):
         """
         Retira el artículo de la conferencia de forma permanente (HU-21).
@@ -363,7 +399,7 @@ class AutorArticulo(models.Model):
 
 
 # ---------------------------------------------------------------------------
-# VERSIONES DEL ARCHIVO PDF DEL ARTÍCULO (HU-16 y HU-23)
+# VERSIONES DEL ARCHIVO PDF DEL ARTÍCULO (HU-16, HU-23 y HU-32)
 # ---------------------------------------------------------------------------
 class VersionArticulo(models.Model):
     """
@@ -373,7 +409,8 @@ class VersionArticulo(models.Model):
       - INICIAL:    el manuscrito de la postulación (HU-16) y cada reemplazo que
                     el autor sube antes del cierre (HU-23): versión 1, 2, 3...
       - CORRECCION: la versión corregida después de la revisión.
-      - FINAL:      la versión final para la publicación.
+      - FINAL:      la versión final para la publicación (HU-32), junto con el
+                    formato de cesión de derechos de autor (copyright).
 
     El PDF NO se guarda en la base de datos: está en un bucket PRIVADO de
     Supabase Storage. Aquí solo se guarda su ruta dentro del bucket
@@ -410,6 +447,18 @@ class VersionArticulo(models.Model):
     # Es NULL en las versiones subidas antes de la HU-23.
     tamano_bytes = models.PositiveIntegerField("tamaño en bytes", null=True, blank=True)
 
+    # --- Formato de cesión de derechos de autor (HU-32) -----------------------
+    # Solo la versión FINAL lo tiene: es el segundo PDF que exige la
+    # publicación. Va en su propia carpeta del bucket
+    # ("articulos/7/copyright/<uuid>.pdf"); en las demás versiones queda vacío.
+    ruta_copyright = models.CharField("ruta del copyright", max_length=500, blank=True, default="")
+    nombre_copyright = models.CharField(
+        "nombre del archivo de copyright", max_length=255, blank=True, default=""
+    )
+    tamano_copyright_bytes = models.PositiveIntegerField(
+        "tamaño del copyright en bytes", null=True, blank=True
+    )
+
     fecha_subida = models.DateTimeField("fecha de subida", auto_now_add=True)
 
     class Meta:
@@ -436,6 +485,23 @@ class VersionArticulo(models.Model):
                 condition=Q(tamano_bytes__isnull=True)
                 | Q(tamano_bytes__gte=1, tamano_bytes__lte=10 * 1024 * 1024),
                 name="ck_version_articulo_tamano_max_10mb",
+            ),
+            # HU-32: el copyright también pesa máximo 10 MB, y solo la versión
+            # FINAL lo tiene, completo (ruta y tamaño). Las demás no tienen
+            # ninguno de sus datos: nunca queda un copyright "a medias".
+            models.CheckConstraint(
+                condition=Q(tamano_copyright_bytes__isnull=True)
+                | Q(tamano_copyright_bytes__gte=1, tamano_copyright_bytes__lte=10 * 1024 * 1024),
+                name="ck_version_copyright_tamano_max_10mb",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(tipo="FINAL", tamano_copyright_bytes__isnull=False) & ~Q(ruta_copyright="")
+                ) | (
+                    ~Q(tipo="FINAL")
+                    & Q(ruta_copyright="", nombre_copyright="", tamano_copyright_bytes=None)
+                ),
+                name="ck_version_copyright_solo_en_final",
             ),
         ]
 

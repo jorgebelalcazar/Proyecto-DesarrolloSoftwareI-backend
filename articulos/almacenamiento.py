@@ -1,5 +1,5 @@
 """
-Conexión con Supabase Storage para los PDF de los artículos (HU-16, HU-19 y HU-24).
+Conexión con Supabase Storage para los PDF de los artículos (HU-16, HU-19, HU-24 y HU-32).
 
 Los PDF se guardan en un bucket PRIVADO: nadie puede abrirlos con una URL
 pública. Django se conecta con la llave "service_role", que tiene permisos
@@ -41,19 +41,25 @@ def _bucket():
     return cliente.storage.from_(settings.SUPABASE_STORAGE_BUCKET)
 
 
-def subir_pdf_articulo(articulo_id, archivo):
+def subir_pdf_articulo(articulo_id, archivo, carpeta=""):
     """
     Sube el PDF al bucket y devuelve su ruta dentro de él.
 
-    La ruta es "articulos/<id del artículo>/<uuid>.pdf". El nombre es un UUID
-    aleatorio y no el nombre original del archivo: así dos archivos nunca se
-    pisan, y un nombre malicioso (por ejemplo "../../otro.pdf") no puede
-    cambiar la carpeta de destino.
+    La ruta es "articulos/<id del artículo>/<uuid>.pdf". Con "carpeta", el
+    archivo va en una subcarpeta: la versión final (HU-32) usa "final" y el
+    formato de cesión de derechos usa "copyright":
+        "articulos/<id>/final/<uuid>.pdf" y "articulos/<id>/copyright/<uuid>.pdf"
+
+    El nombre es un UUID aleatorio y no el nombre original del archivo: así
+    dos archivos nunca se pisan, y un nombre malicioso (por ejemplo
+    "../../otro.pdf") no puede cambiar la carpeta de destino. La carpeta la
+    elige el código, nunca el usuario.
 
     "upsert": "false" hace que Supabase rechace la subida si la ruta ya
     existe, en lugar de reemplazar un archivo.
     """
-    ruta = f"articulos/{articulo_id}/{uuid4()}.pdf"
+    destino = f"articulos/{articulo_id}/{carpeta}/" if carpeta else f"articulos/{articulo_id}/"
+    ruta = f"{destino}{uuid4()}.pdf"
     archivo.seek(0)
     _bucket().upload(
         path=ruta,

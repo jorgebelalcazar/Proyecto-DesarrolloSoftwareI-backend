@@ -8,6 +8,9 @@ Contenido:
   - ArticuloResumenSerializer: una fila de los listados de artículos (HU-17).
   - ArticuloCatalogoSerializer: una fila del catálogo, con su autor (HU-18).
   - SubirVersionInicialSerializer y VersionArticuloSerializer: PDF inicial (HU-16).
+  - HistorialVersionSerializer: historial de versiones del PDF (HU-24).
+  - SubirVersionCorregidaSerializer: PDF de la versión corregida (HU-30).
+  - SubirVersionFinalSerializer y VersionFinalSerializer: PDF final y copyright (HU-32).
   - ArticuloDetalleSerializer: ficha completa del artículo con su PDF (HU-19)
     y, con veredicto, la retroalimentación anónima de los jurados (HU-29).
   - EditarArticuloSerializer: modificar el artículo propio (HU-20).
@@ -274,6 +277,8 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
         datos = super().to_representation(instance)
         datos["linea_tematica"] = LineaTematicaSerializer(instance.linea_tematica).data
         return datos
+
+
 # ===========================================================================
 # HU-17: LISTADOS DE ARTÍCULOS
 # ===========================================================================
@@ -338,7 +343,6 @@ class ArticuloCatalogoSerializer(ArticuloResumenSerializer):
         fields = ArticuloResumenSerializer.Meta.fields + ["autor_responsable"]
         read_only_fields = fields
 
-
 # ===========================================================================
 # HU-16: PDF INICIAL DEL ARTÍCULO
 # ===========================================================================
@@ -374,6 +378,42 @@ class SubirVersionCorregidaSerializer(SubirVersionInicialSerializer):
     """
 
 
+class SubirVersionFinalSerializer(serializers.Serializer):
+    """
+    Los DOS PDF de la versión final (HU-32, criterios 1 y 2).
+
+    Entrada (multipart/form-data):
+      - pdf_final:     el artículo listo para la publicación oficial;
+      - pdf_copyright: el formato diligenciado de cesión de derechos de autor.
+
+    Los dos son obligatorios y cada uno pasa las mismas validaciones del PDF
+    inicial: .pdf, MIME application/pdf, máximo 10 MB y firma %PDF. El error
+    queda en el campo del archivo que falló:
+        {"pdf_copyright": ["Debe adjuntar el formato de cesión de derechos (copyright)."]}
+    """
+
+    pdf_final = serializers.FileField(
+        error_messages={
+            "required": "Debe adjuntar el PDF final del artículo.",
+            "empty": "El PDF final está vacío.",
+            "invalid": "El PDF final debe tener extensión .pdf.",
+        },
+    )
+    pdf_copyright = serializers.FileField(
+        error_messages={
+            "required": "Debe adjuntar el formato de cesión de derechos (copyright).",
+            "empty": "El formato de copyright está vacío.",
+            "invalid": "El formato de copyright debe tener extensión .pdf.",
+        },
+    )
+
+    def validate_pdf_final(self, archivo):
+        return validar_pdf(archivo)
+
+    def validate_pdf_copyright(self, archivo):
+        return validar_pdf(archivo)
+
+
 class VersionArticuloSerializer(serializers.ModelSerializer):
     """
     Versión registrada del artículo, para la respuesta (HU-16 y HU-23).
@@ -392,6 +432,7 @@ class VersionArticuloSerializer(serializers.ModelSerializer):
             "nombre_archivo", "tamano_bytes", "fecha_subida",
         ]
         read_only_fields = fields
+
 
 class HistorialVersionSerializer(VersionArticuloSerializer):
     """
@@ -423,6 +464,22 @@ class HistorialVersionSerializer(VersionArticuloSerializer):
 
     def get_vence_en_segundos(self, version):
         return VIGENCIA_URL_FIRMADA_SEGUNDOS if self.get_url(version) else None
+
+
+class VersionFinalSerializer(VersionArticuloSerializer):
+    """
+    Versión FINAL registrada, para la respuesta de la HU-32.
+
+    Agrega a los datos de la versión los del formato de copyright (nombre y
+    tamaño). Igual que con el PDF, nunca sale la ruta del bucket.
+    """
+
+    class Meta(VersionArticuloSerializer.Meta):
+        fields = VersionArticuloSerializer.Meta.fields + [
+            "nombre_copyright", "tamano_copyright_bytes",
+        ]
+        read_only_fields = fields
+
 # ===========================================================================
 # HU-19: DETALLE DEL ARTÍCULO
 # ===========================================================================
@@ -461,6 +518,8 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
        "motivo_no_editable": "El plazo de postulación de ... venció el ...",
        "puede_subir_correccion": true,
        "motivo_sin_correccion": null,
+       "puede_subir_version_final": false,
+       "motivo_sin_version_final": "El artículo está APROBADO: ...",
        "puede_deshabilitar": false}
       - puede_editar: modificar metadatos (HU-20), coautores (HU-15) y subir
         una versión del PDF (HU-23). Solo el autor responsable, con el rol
@@ -470,6 +529,10 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         autor responsable, con el artículo APROBADO, el plazo de corrección
         abierto y sin avales de presentación.
       - motivo_sin_correccion: por qué no puede subirla, o null si puede.
+      - puede_subir_version_final: subir el PDF final y el copyright (HU-32).
+        Solo el autor responsable, con el artículo CON_AVAL_PRESENTACION, el
+        plazo de versión final abierto y sin avales de publicación.
+      - motivo_sin_version_final: por qué no puede subirla, o null si puede.
       - puede_deshabilitar: rol activo COMITE y el artículo aún habilitado (HU-21).
 
     Formato de "pdf" (la versión de la HU-16 más su enlace):
@@ -511,6 +574,8 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
             que revisan la HU-15, la HU-20 y la HU-23 antes de modificar;
           - Articulo.motivo_sin_correccion() (estado, plazo de corrección y
             avales), la que revisa la carga de la versión corregida (HU-30);
+          - Articulo.motivo_sin_version_final(), la que revisa la carga de la
+            versión final y el copyright (HU-32);
           - el rol activo (obtener_rol_activo, HU-04) y el autor responsable,
             como EsAutorResponsable y PuedeVerArticulo.
         Así el botón que muestra el front-end nunca contradice la respuesta
@@ -525,15 +590,19 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         if es_su_autor:
             motivo = articulo.motivo_no_editable()
             motivo_correccion = articulo.motivo_sin_correccion()
+            motivo_final = articulo.motivo_sin_version_final()
         else:
             motivo = "Solo el autor responsable puede modificar el artículo."
             motivo_correccion = "Solo el autor responsable puede subir la versión corregida."
+            motivo_final = "Solo el autor responsable puede subir la versión final."
 
         return {
             "puede_editar": motivo is None,
             "motivo_no_editable": motivo,
             "puede_subir_correccion": motivo_correccion is None,
             "motivo_sin_correccion": motivo_correccion,
+            "puede_subir_version_final": motivo_final is None,
+            "motivo_sin_version_final": motivo_final,
             "puede_deshabilitar": (
                 rol == Rol.Nombre.COMITE and articulo.estado != Articulo.Estado.DESHABILITADO
             ),
@@ -623,6 +692,7 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         datos["url"] = url
         datos["vence_en_segundos"] = VIGENCIA_URL_FIRMADA_SEGUNDOS if url else None
         return datos
+
 
 # ===========================================================================
 # HU-20: MODIFICAR UN ARTÍCULO PROPIO

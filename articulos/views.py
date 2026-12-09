@@ -11,6 +11,7 @@ Vistas (endpoints) del dominio de artículos.
   PATCH /api/articulos/{id}/deshabilitar/   -> retirar el artículo (HU-21, Comité).
   GET  /api/articulos/{id}/versiones/       -> historial de versiones del PDF (HU-24).
   POST /api/articulos/{id}/version-corregida/ -> subir la versión corregida (HU-30).
+  POST /api/articulos/{id}/version-final/   -> subir la versión final y el copyright (HU-32).
 """
 
 import logging
@@ -34,6 +35,7 @@ from .excepciones import (
     ArticuloNoEditable,
     DeshabilitacionNoPermitida,
     VersionCorregidaNoPermitida,
+    VersionFinalNoPermitida,
     VersionSimultanea,
 )
 from .filters import ArticuloCatalogoFilter, ArticuloFilter, OrdenEstable
@@ -51,8 +53,10 @@ from .serializers import (
     EditarArticuloSerializer,
     HistorialVersionSerializer,
     SubirVersionCorregidaSerializer,
+    SubirVersionFinalSerializer,
     SubirVersionInicialSerializer,
     VersionArticuloSerializer,
+    VersionFinalSerializer,
     guardar_coautores,
 )
 
@@ -220,6 +224,7 @@ class CoautoresArticuloView(generics.GenericAPIView):
             guardar_coautores(articulo, serializer.validated_data["coautores"])
 
         return self.respuesta(articulo)
+
 
 class MisArticulosView(generics.ListAPIView):
     """
@@ -403,7 +408,6 @@ class VersionesArticuloView(generics.GenericAPIView):
 
         return Response(VersionArticuloSerializer(version).data, status=status.HTTP_201_CREATED)
 
-
 class VersionCorregidaView(generics.GenericAPIView):
     """
     POST /api/articulos/{id}/version-corregida/   (HU-30)
@@ -521,6 +525,130 @@ def registrar_version_corregida(articulo_id, ruta, archivo):
         )
 
 
+class VersionFinalView(generics.GenericAPIView):
+    """
+    POST /api/articulos/{id}/version-final/   (HU-32)
+
+    El autor responsable entrega los DOS documentos de la publicación oficial:
+    el PDF final del artículo y el formato diligenciado de cesión de derechos
+    de autor (copyright). Con ellos los jurados dan su aval de publicación (HU-33).
+
+    Requiere token JWT y el rol activo AUTOR (cabecera X-Rol-Activo).
+
+    Entrada (multipart/form-data): "pdf_final" y "pdf_copyright", ambos obligatorios.
+
+    Reglas (Articulo.motivo_sin_version_final):
+      - solo el autor responsable (403 para otro autor o para otro rol);
+      - el artículo debe estar CON_AVAL_PRESENTACION (criterio 1);
+      - fecha actual <= límite de versión final de su edición;
+      - ningún jurado ha registrado todavía su aval de publicación;
+      - cada PDF: .pdf, application/pdf, firma %PDF y máximo 10 MB (criterio 2).
+
+    Los dos archivos van al bucket privado en carpetas separadas (criterio 3):
+    "articulos/<id>/final/<uuid>.pdf" y "articulos/<id>/copyright/<uuid>.pdf",
+    y se registran en UNA fila de VERSION_ARTICULO con tipo FINAL y el número
+    siguiente. Si el autor los sube otra vez antes del primer aval de
+    publicación, se conserva la entrega anterior y la más reciente es la vigente.
+
+    Respuestas:
+      - 201 Created:      la versión FINAL con los datos de los dos archivos
+                          (sin las rutas privadas del bucket).
+      - 400 Bad Request:  falta un PDF o no es válido (error en su campo); o el
+                          artículo no tiene aval de presentación, venció el
+                          plazo, ya hay avales de publicación u otra carga llegó
+                          al mismo tiempo ("detail").
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es AUTOR o el artículo es de otro autor.
+      - 404 Not Found:    no existe un artículo con ese id.
+      - 503 Service Unavailable: Supabase Storage no respondió.
+    """
+
+    queryset = Articulo.objects.select_related("conferencia")
+    serializer_class = SubirVersionFinalSerializer
+    parser_classes = [MultiPartParser]
+    permission_classes = [RequiereRolActivo, EsAutorResponsable]
+    roles_permitidos = [Rol.Nombre.AUTOR]
+    http_method_names = ["post", "options"]
+
+    def post(self, request, pk):
+        # Paso 1: buscar el artículo y revisar rol y titularidad (404 o 403).
+        articulo = self.get_object()
+
+        # Paso 2: estado, plazo y avales de publicación (400), ANTES de subir.
+        validar_articulo_para_version_final(articulo)
+
+        # Paso 3: validar los dos archivos (400 con el error en su campo).
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        pdf_final = serializer.validated_data["pdf_final"]
+        pdf_copyright = serializer.validated_data["pdf_copyright"]
+
+        # Paso 4: subir los dos PDF a carpetas separadas, FUERA de la
+        # transacción. Si el segundo falla, se borra el primero: o quedan
+        # los dos en el bucket o no queda ninguno.
+        rutas = []
+        try:
+            rutas.append(subir_pdf_articulo(articulo.id, pdf_final, carpeta="final"))
+            rutas.append(subir_pdf_articulo(articulo.id, pdf_copyright, carpeta="copyright"))
+        except Exception as error:
+            logger.exception("No se pudo subir la versión final del artículo %s.", articulo.id)
+            for ruta in rutas:
+                borrar_pdf_huerfano(ruta)
+            raise AlmacenamientoNoDisponible() from error
+
+        # Paso 5: registrar la versión FINAL. Si algo falla (otra carga
+        # simultánea, el plazo cerró o un jurado avaló mientras subía), se
+        # borran los dos PDF recién subidos.
+        try:
+            version = registrar_version_final(articulo.id, *rutas, pdf_final, pdf_copyright)
+        except Exception as error:
+            for ruta in rutas:
+                borrar_pdf_huerfano(ruta)
+            if isinstance(error, IntegrityError):
+                raise VersionSimultanea() from error
+            raise
+
+        return Response(VersionFinalSerializer(version).data, status=status.HTTP_201_CREATED)
+
+
+def validar_articulo_para_version_final(articulo):
+    """Lanza 400 con el motivo si el artículo no puede recibir la versión final (HU-32)."""
+    motivo = articulo.motivo_sin_version_final()
+    if motivo:
+        raise VersionFinalNoPermitida(motivo)
+
+
+def registrar_version_final(articulo_id, ruta_final, ruta_copyright, pdf_final, pdf_copyright):
+    """
+    Registra en VERSION_ARTICULO la versión FINAL con sus dos archivos (HU-32).
+
+    Igual que la versión corregida (HU-30): en una transacción, con la fila
+    del artículo bloqueada y volviendo a revisar estado, plazo y avales,
+    porque pudieron cambiar mientras los PDF subían. El aval de publicación
+    (HU-33) bloquea la MISMA fila, así que una entrega y un aval no se cruzan.
+    """
+    with transaction.atomic():
+        articulo = (
+            Articulo.objects.select_for_update(of=("self",))
+            .select_related("conferencia")
+            .get(pk=articulo_id)
+        )
+        validar_articulo_para_version_final(articulo)
+
+        ultimo = articulo.versiones.aggregate(maximo=Max("numero"))["maximo"] or 0
+        return VersionArticulo.objects.create(
+            articulo=articulo,
+            tipo=VersionArticulo.Tipo.FINAL,
+            numero=ultimo + 1,
+            ruta_pdf=ruta_final,
+            nombre_archivo=pdf_final.name[:255],
+            tamano_bytes=pdf_final.size,
+            ruta_copyright=ruta_copyright,
+            nombre_copyright=pdf_copyright.name[:255],
+            tamano_copyright_bytes=pdf_copyright.size,
+        )
+
+
 def registrar_version_inicial(articulo_id, ruta, archivo):
     """
     Registra en VERSION_ARTICULO la siguiente versión INICIAL del artículo (HU-23).
@@ -566,6 +694,7 @@ def borrar_pdf_huerfano(ruta):
         eliminar_pdf_articulo(ruta)
     except Exception:
         logger.exception("No se pudo borrar el PDF huérfano %s.", ruta)
+
 
 class ArticuloDetalleView(generics.RetrieveUpdateAPIView):
     """
