@@ -365,7 +365,13 @@ class SubirVersionInicialSerializer(serializers.Serializer):
 
 
 class SubirVersionCorregidaSerializer(SubirVersionInicialSerializer):
-    """Archivo PDF requerido para la versión corregida (HU-30)."""
+    """
+    PDF de la versión corregida (HU-30, criterio 2).
+
+    Hereda las mismas validaciones del PDF inicial: .pdf, MIME
+    application/pdf, máximo 10 MB y firma %PDF. Es una clase aparte para
+    que la HU-30 pueda cambiar sus mensajes sin tocar la HU-16.
+    """
 
 
 class VersionArticuloSerializer(serializers.ModelSerializer):
@@ -420,6 +426,17 @@ class HistorialVersionSerializer(VersionArticuloSerializer):
 # ===========================================================================
 # HU-19: DETALLE DEL ARTÍCULO
 # ===========================================================================
+# Estados en que el artículo ya tiene veredicto (HU-29) y sus evaluaciones se
+# pueden mostrar: el veredicto y todas las fases de aval que vienen después.
+ESTADOS_CON_VEREDICTO = (
+    Articulo.Estado.APROBADO,
+    Articulo.Estado.RECHAZADO,
+    Articulo.Estado.CON_AVAL_PRESENTACION,
+    Articulo.Estado.CON_AVAL_PUBLICACION,
+    Articulo.Estado.NO_SELECCIONADO,
+)
+
+
 class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
     """
     Ficha completa de un artículo (HU-19.1).
@@ -432,7 +449,9 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
       - pdf: la versión más reciente del PDF, con un enlace firmado y
         temporal para abrirlo (criterio 2), o null si aún no tiene PDF.
       - retroalimentacion: con veredicto, las 3 evaluaciones ANÓNIMAS
-        (HU-29.1b); null mientras el artículo no tiene veredicto.
+        (HU-29.1b); null mientras el artículo no tiene veredicto. Se sigue
+        viendo en las fases de aval (HU-30 a HU-34): el autor las necesita
+        para corregir.
       - habilitado, motivo_deshabilitacion y fecha_deshabilitacion (HU-21).
       - acciones: qué botones puede mostrar el front-end para QUIEN consulta,
         calculado con las mismas reglas que aplica el back al ejecutarlas.
@@ -440,11 +459,17 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
     Formato de "acciones":
       {"puede_editar": false,
        "motivo_no_editable": "El plazo de postulación de ... venció el ...",
+       "puede_subir_correccion": true,
+       "motivo_sin_correccion": null,
        "puede_deshabilitar": false}
       - puede_editar: modificar metadatos (HU-20), coautores (HU-15) y subir
         una versión del PDF (HU-23). Solo el autor responsable, con el rol
         activo AUTOR, mientras el artículo esté habilitado y el plazo abierto.
       - motivo_no_editable: por qué no puede editar, o null si puede.
+      - puede_subir_correccion: subir la versión corregida (HU-30). Solo el
+        autor responsable, con el artículo APROBADO, el plazo de corrección
+        abierto y sin avales de presentación.
+      - motivo_sin_correccion: por qué no puede subirla, o null si puede.
       - puede_deshabilitar: rol activo COMITE y el artículo aún habilitado (HU-21).
 
     Formato de "pdf" (la versión de la HU-16 más su enlace):
@@ -484,6 +509,8 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         Reutiliza las MISMAS reglas que validan las operaciones:
           - Articulo.motivo_no_editable() (deshabilitado o plazo vencido), la
             que revisan la HU-15, la HU-20 y la HU-23 antes de modificar;
+          - Articulo.motivo_sin_correccion() (estado, plazo de corrección y
+            avales), la que revisa la carga de la versión corregida (HU-30);
           - el rol activo (obtener_rol_activo, HU-04) y el autor responsable,
             como EsAutorResponsable y PuedeVerArticulo.
         Así el botón que muestra el front-end nunca contradice la respuesta
@@ -497,12 +524,16 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
 
         if es_su_autor:
             motivo = articulo.motivo_no_editable()
+            motivo_correccion = articulo.motivo_sin_correccion()
         else:
             motivo = "Solo el autor responsable puede modificar el artículo."
+            motivo_correccion = "Solo el autor responsable puede subir la versión corregida."
 
         return {
             "puede_editar": motivo is None,
             "motivo_no_editable": motivo,
+            "puede_subir_correccion": motivo_correccion is None,
+            "motivo_sin_correccion": motivo_correccion,
             "puede_deshabilitar": (
                 rol == Rol.Nombre.COMITE and articulo.estado != Articulo.Estado.DESHABILITADO
             ),
@@ -512,8 +543,12 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         """
         Las evaluaciones de los jurados, anónimas, una vez hay veredicto (HU-29.1b).
 
-          - null mientras el artículo no está APROBADO ni RECHAZADO: nadie ve
-            evaluaciones a medias.
+          - null mientras el artículo no tiene veredicto (POSTULADO o
+            EN_REVISION) o está DESHABILITADO: nadie ve evaluaciones a medias.
+          - Se sigue mostrando en las fases de aval (CON_AVAL_PRESENTACION,
+            CON_AVAL_PUBLICACION y NO_SELECCIONADO). Ahí el estado ya no es el
+            veredicto, pero a esas fases solo se llega desde APROBADO: el
+            veredicto es RECHAZADO solo si el estado es RECHAZADO.
           - Cada evaluación sale como "Jurado 1", "Jurado 2" y "Jurado 3", en
             el orden de asignación. Nunca sale QUIÉN evaluó: ni id, ni nombre,
             ni correo (revisión por pares ciega).
@@ -521,16 +556,21 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         Usa las revisiones y calificaciones precargadas por la vista
         (prefetch_related): no hace consultas adicionales.
         """
-        if articulo.estado not in (Articulo.Estado.APROBADO, Articulo.Estado.RECHAZADO):
+        if articulo.estado not in ESTADOS_CON_VEREDICTO:
             return None
         revisiones = [r for r in articulo.revisiones.all() if r.completada]
         if len(revisiones) < JURADOS_POR_ARTICULO:
             return None
 
+        aceptaciones = sum(1 for r in revisiones if r.decision == Revision.Decision.ACEPTADO)
+        veredicto = (
+            Articulo.Estado.RECHAZADO if articulo.estado == Articulo.Estado.RECHAZADO
+            else Articulo.Estado.APROBADO
+        )
         return {
-            "veredicto": articulo.estado,
-            "veredicto_nombre": articulo.get_estado_display(),
-            "aceptaciones": sum(1 for r in revisiones if r.decision == Revision.Decision.ACEPTADO),
+            "veredicto": veredicto,
+            "veredicto_nombre": veredicto.label,
+            "aceptaciones": aceptaciones,
             "evaluaciones": [
                 self._evaluacion_anonima(numero, revision)
                 for numero, revision in enumerate(revisiones, start=1)
@@ -583,7 +623,6 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         datos["url"] = url
         datos["vence_en_segundos"] = VIGENCIA_URL_FIRMADA_SEGUNDOS if url else None
         return datos
-
 
 # ===========================================================================
 # HU-20: MODIFICAR UN ARTÍCULO PROPIO

@@ -6,14 +6,18 @@ Endpoint: GET /api/articulos/{id}/
 La ficha dice qué botones puede mostrar el front-end para QUIEN consulta:
   - puede_editar / motivo_no_editable: editar metadatos (HU-20), coautores
     (HU-15) y subir versiones del PDF (HU-23);
+  - puede_subir_correccion / motivo_sin_correccion: subir la versión
+    corregida (HU-30);
   - puede_deshabilitar: retirar el artículo (HU-21);
 y además habilitado, motivo_deshabilitacion y fecha_deshabilitacion.
 
-La prueba clave es la de consistencia: si la ficha dice que no se puede
-editar, el PATCH responde 400 con el MISMO motivo.
+Las pruebas clave son las de consistencia: si la ficha dice que no se puede,
+el PATCH (HU-20) o el POST de la corrección (HU-30) responden 400 con el
+MISMO motivo.
 """
 
 from datetime import timedelta
+from unittest.mock import patch
 
 from django.urls import reverse
 from django.utils import timezone
@@ -22,12 +26,18 @@ from rest_framework.test import APITestCase
 
 from conferencias.models import Conferencia
 from core.models import LineaTematica
+from revisiones.models import Aval, Revision
 from usuarios.models import Rol
 
 from .models import Articulo
 from .test_detalle_articulo import crear_conferencia, crear_usuario
+from .test_version_corregida import archivo_pdf
 
 SOLO_EL_AUTOR = "Solo el autor responsable puede modificar el artículo."
+SOLO_EL_AUTOR_CORRIGE = "Solo el autor responsable puede subir la versión corregida."
+SOLO_APROBADO = (
+    "El artículo está POSTULADO: solo un artículo APROBADO puede recibir la versión corregida."
+)
 
 
 class AccionesDeLaFichaTests(APITestCase):
@@ -70,7 +80,11 @@ class AccionesDeLaFichaTests(APITestCase):
 
         self.assertEqual(
             datos["acciones"],
-            {"puede_editar": True, "motivo_no_editable": None, "puede_deshabilitar": False},
+            {
+                "puede_editar": True, "motivo_no_editable": None,
+                "puede_subir_correccion": False, "motivo_sin_correccion": SOLO_APROBADO,
+                "puede_deshabilitar": False,
+            },
         )
         self.assertEqual(
             (datos["habilitado"], datos["motivo_deshabilitacion"], datos["fecha_deshabilitacion"]),
@@ -100,7 +114,11 @@ class AccionesDeLaFichaTests(APITestCase):
     def test_el_comite_puede_deshabilitar_pero_no_editar(self):
         self.assertEqual(
             self.ficha(self.comite)["acciones"],
-            {"puede_editar": False, "motivo_no_editable": SOLO_EL_AUTOR, "puede_deshabilitar": True},
+            {
+                "puede_editar": False, "motivo_no_editable": SOLO_EL_AUTOR,
+                "puede_subir_correccion": False, "motivo_sin_correccion": SOLO_EL_AUTOR_CORRIGE,
+                "puede_deshabilitar": True,
+            },
         )
 
     def test_ya_deshabilitado_el_comite_no_puede_deshabilitarlo_otra_vez(self):
@@ -135,3 +153,54 @@ class AccionesDeLaFichaTests(APITestCase):
 
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(respuesta.data["detail"], motivo)
+
+    # ------------------------------------- Versión corregida (HU-30)
+    def aprobar(self):
+        Articulo.objects.filter(pk=self.articulo.pk).update(estado=Articulo.Estado.APROBADO)
+
+    def test_con_el_articulo_aprobado_el_autor_puede_subir_la_correccion(self):
+        self.aprobar()
+
+        acciones = self.ficha(self.autor)["acciones"]
+
+        self.assertEqual(
+            (acciones["puede_subir_correccion"], acciones["motivo_sin_correccion"]), (True, None)
+        )
+
+    def test_con_un_aval_registrado_ya_no_puede_subirla(self):
+        self.aprobar()
+        revision = Revision.objects.create(
+            articulo=self.articulo, revisor=self.comite,
+            estado=Revision.Estado.COMPLETADA, decision=Revision.Decision.ACEPTADO,
+            comentarios="Bien.", fecha_entrega=timezone.now(),
+        )
+        Aval.objects.create(
+            revision=revision, tipo=Aval.Tipo.PRESENTACION,
+            decision=Aval.Decision.OTORGADO, comentarios="Atendió las observaciones.",
+        )
+
+        acciones = self.ficha(self.autor)["acciones"]
+
+        self.assertFalse(acciones["puede_subir_correccion"])
+        self.assertIn("aval de presentación", acciones["motivo_sin_correccion"])
+
+    @patch("articulos.views.subir_pdf_articulo")
+    def test_si_la_ficha_dice_que_no_corrige_el_post_responde_lo_mismo(self, subir):
+        self.aprobar()
+        ahora = timezone.now()
+        Conferencia.objects.filter(pk=self.conferencia.pk).update(
+            limite_postulacion=ahora - timedelta(minutes=3),
+            limite_revision=ahora - timedelta(minutes=2),
+            limite_correccion=ahora - timedelta(minutes=1),
+        )
+        motivo = self.ficha(self.autor)["acciones"]["motivo_sin_correccion"]
+
+        respuesta = self.client.post(
+            reverse("articulos:version-corregida", args=[self.articulo.pk]),
+            {"archivo": archivo_pdf()}, format="multipart",
+        )
+
+        self.assertIn("plazo de corrección", motivo)
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(respuesta.data["detail"], motivo)
+        subir.assert_not_called()

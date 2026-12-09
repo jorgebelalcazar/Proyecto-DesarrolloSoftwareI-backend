@@ -8,6 +8,7 @@ Cubren:
   - Las evaluaciones son anónimas: "Jurado 1/2/3", sin id, nombre ni correo.
   - Puntajes por criterio, totales y fecha en hora de Colombia.
   - Mientras no hay veredicto, "retroalimentacion" es null.
+  - En las fases de aval (HU-30 a HU-34) se sigue viendo, con veredicto APROBADO.
   - Un autor ajeno sigue recibiendo 403 (regla de la HU-19).
 """
 
@@ -122,6 +123,25 @@ class RetroalimentacionArticuloTests(APITestCase):
         retro = self.consultar_como(self.autor, "AUTOR").data["retroalimentacion"]
 
         self.assertEqual(retro["veredicto"], "RECHAZADO")
+
+    def test_se_sigue_viendo_en_las_fases_de_aval_con_veredicto_aprobado(self):
+        # El autor necesita las observaciones para la versión corregida (HU-30)
+        # y la final (HU-32), aunque el estado ya no sea APROBADO.
+        for estado in (
+            Articulo.Estado.CON_AVAL_PRESENTACION,
+            Articulo.Estado.CON_AVAL_PUBLICACION,
+            Articulo.Estado.NO_SELECCIONADO,
+        ):
+            with self.subTest(estado=estado):
+                Articulo.objects.filter(pk=self.articulo.pk).update(estado=estado)
+
+                retro = self.consultar_como(self.autor, "AUTOR").data["retroalimentacion"]
+
+                self.assertEqual(
+                    (retro["veredicto"], retro["veredicto_nombre"], retro["aceptaciones"]),
+                    ("APROBADO", "Aprobado", 2),
+                )
+                self.assertEqual(len(retro["evaluaciones"]), 3)
 
     # ------------------------------------------- Sin veredicto: null
     def test_es_null_mientras_no_hay_veredicto(self):

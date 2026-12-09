@@ -9,6 +9,8 @@ Vistas (endpoints) del dominio de artículos.
   GET /api/articulos/{id}/                  -> ficha completa del artículo (HU-19).
   PUT y PATCH /api/articulos/{id}/          -> modificar el artículo propio (HU-20).
   PATCH /api/articulos/{id}/deshabilitar/   -> retirar el artículo (HU-21, Comité).
+  GET  /api/articulos/{id}/versiones/       -> historial de versiones del PDF (HU-24).
+  POST /api/articulos/{id}/version-corregida/ -> subir la versión corregida (HU-30).
 """
 
 import logging
@@ -31,8 +33,8 @@ from .excepciones import (
     AlmacenamientoNoDisponible,
     ArticuloNoEditable,
     DeshabilitacionNoPermitida,
-    VersionSimultanea,
     VersionCorregidaNoPermitida,
+    VersionSimultanea,
 )
 from .filters import ArticuloCatalogoFilter, ArticuloFilter, OrdenEstable
 from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo
@@ -48,8 +50,8 @@ from .serializers import (
     DeshabilitarArticuloSerializer,
     EditarArticuloSerializer,
     HistorialVersionSerializer,
-    SubirVersionInicialSerializer,
     SubirVersionCorregidaSerializer,
+    SubirVersionInicialSerializer,
     VersionArticuloSerializer,
     guardar_coautores,
 )
@@ -404,21 +406,37 @@ class VersionesArticuloView(generics.GenericAPIView):
 
 class VersionCorregidaView(generics.GenericAPIView):
     """
-    POST /api/articulos/{id}/version-corregida/ (HU-30).
+    POST /api/articulos/{id}/version-corregida/   (HU-30)
 
-    Permite que el autor responsable suba un PDF corregido de un artículo
-    aprobado, hasta el límite de corrección de su conferencia.
+    El autor responsable sube el PDF corregido de su artículo APROBADO,
+    atendiendo las observaciones de los jurados (HU-29). Con esa versión los
+    mismos jurados dan su aval de presentación (HU-31).
 
-    Entrada (multipart/form-data): campo "archivo" con PDF de hasta 10 MB.
-    Requiere token JWT y rol activo AUTOR en X-Rol-Activo.
+    Requiere token JWT y el rol activo AUTOR (cabecera X-Rol-Activo).
+
+    Entrada (multipart/form-data): campo "archivo" con el PDF.
+
+    Reglas (Articulo.motivo_sin_correccion):
+      - solo el autor responsable (403 para otro autor o para otro rol);
+      - el artículo debe estar APROBADO (no RECHAZADO ni otro estado);
+      - fecha actual <= límite de corrección de su edición;
+      - ningún jurado ha registrado todavía su aval de presentación;
+      - PDF real (.pdf, application/pdf, firma %PDF) de máximo 10 MB.
+
+    Se guarda en el bucket privado de Supabase y se registra en
+    VERSION_ARTICULO con tipo CORRECCION y el número siguiente (1, 2, 3...
+    contando todas las versiones del artículo). Si el autor sube otra antes
+    del primer aval, se conserva la anterior y la más reciente es la vigente.
 
     Respuestas:
-      - 201 Created: versión CORRECCION registrada.
-      - 400 Bad Request: artículo no aprobado, plazo vencido o PDF inválido.
-      - 401 Unauthorized: token ausente o inválido.
-      - 403 Forbidden: rol no autorizado o usuario no responsable.
-      - 404 Not Found: artículo inexistente.
-      - 503 Service Unavailable: Supabase no disponible.
+      - 201 Created:      la versión registrada (sin la ruta privada del bucket).
+      - 400 Bad Request:  el PDF no es válido (error en "archivo"); o el
+                          artículo no está APROBADO, venció el plazo, ya hay
+                          avales u otra carga llegó al mismo tiempo ("detail").
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es AUTOR o el artículo es de otro autor.
+      - 404 Not Found:    no existe un artículo con ese id.
+      - 503 Service Unavailable: Supabase Storage no respondió.
     """
 
     queryset = Articulo.objects.select_related("conferencia")
@@ -429,65 +447,69 @@ class VersionCorregidaView(generics.GenericAPIView):
     http_method_names = ["post", "options"]
 
     def post(self, request, pk):
-        # Paso 1: buscar el artículo y aplicar rol activo y titularidad (403/404).
+        # Paso 1: buscar el artículo y revisar rol y titularidad (404 o 403).
         articulo = self.get_object()
 
-        # Paso 2: validar estado y plazo antes de procesar o almacenar el PDF.
+        # Paso 2: estado, plazo y avales (400). Se revisa ANTES de subir, para
+        # no gastar espacio en Supabase en vano.
         validar_articulo_para_version_corregida(articulo)
 
-        # Paso 3: DRF valida archivo obligatorio, MIME, tamaño y firma (400).
+        # Paso 3: validar el archivo: .pdf, MIME, <= 10 MB y firma %PDF (400).
         serializer = self.get_serializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         archivo = serializer.validated_data["archivo"]
 
-        # Paso 4: subir a la carpeta privada existente, con una ruta UUID única.
+        # Paso 4: subir el PDF al bucket privado con una ruta nueva (UUID),
+        # FUERA de la transacción: la subida tarda y no debe bloquear la fila.
         try:
             ruta = subir_pdf_articulo(articulo.id, archivo)
         except Exception as error:
             logger.exception("No se pudo subir el PDF corregido del artículo %s.", articulo.id)
             raise AlmacenamientoNoDisponible() from error
 
-        # Paso 5: registrar bajo bloqueo; ante cualquier fallo se compensa la carga.
+        # Paso 5: registrar la versión. Si algo falla (otra carga simultánea,
+        # el plazo cerró o un jurado avaló mientras subía), se borra el PDF
+        # recién subido para que no quede huérfano en el bucket.
         try:
             version = registrar_version_corregida(articulo.id, ruta, archivo)
-        except IntegrityError as error:
+        except Exception as error:
             borrar_pdf_huerfano(ruta)
-            raise VersionSimultanea() from error
-        except Exception:
-            borrar_pdf_huerfano(ruta)
+            if isinstance(error, IntegrityError):
+                raise VersionSimultanea() from error
             raise
 
         return Response(VersionArticuloSerializer(version).data, status=status.HTTP_201_CREATED)
 
 
 def validar_articulo_para_version_corregida(articulo):
-    """Exige estado APROBADO y fecha actual no posterior al límite de corrección (HU-30)."""
-    if articulo.estado != Articulo.Estado.APROBADO:
-        raise VersionCorregidaNoPermitida(
-            "Solo los artículos aprobados pueden recibir una versión corregida."
-        )
-    limite = articulo.conferencia.limite_correccion
-    if limite is None:
-        raise VersionCorregidaNoPermitida(
-            "El artículo no tiene una fecha límite de corrección válida."
-        )
-    if timezone.now() > limite:
-        raise VersionCorregidaNoPermitida(
-            "El plazo para subir la versión corregida ya venció."
-        )
+    """Lanza 400 con el motivo si el artículo no puede recibir la versión corregida (HU-30)."""
+    motivo = articulo.motivo_sin_correccion()
+    if motivo:
+        raise VersionCorregidaNoPermitida(motivo)
 
 
 def registrar_version_corregida(articulo_id, ruta, archivo):
-    """Registra una versión CORRECCION con número consecutivo bajo bloqueo de artículo (HU-30)."""
+    """
+    Registra en VERSION_ARTICULO la versión CORRECCION con el número siguiente (HU-30).
+
+    Igual que la HU-23: en una transacción y con la fila del artículo
+    bloqueada (select_for_update). El aval de presentación (HU-31) bloquea
+    la MISMA fila, así que una corrección y un aval nunca se cruzan:
+      - si el aval llegó primero, aquí se ve y la corrección se rechaza;
+      - si la corrección llegó primero, el jurado avala la versión nueva.
+
+    Dentro del bloqueo se vuelven a revisar estado, plazo y avales: pudieron
+    cambiar mientras el PDF subía a Supabase.
+    """
     with transaction.atomic():
+        # of=("self",): bloquea solo la fila del artículo, no la de la conferencia.
         articulo = (
             Articulo.objects.select_for_update(of=("self",))
             .select_related("conferencia")
             .get(pk=articulo_id)
         )
-        # Revalidar bajo bloqueo porque el estado o el plazo pueden cambiar
-        # mientras Supabase recibe el archivo.
         validar_articulo_para_version_corregida(articulo)
+
         ultimo = articulo.versiones.aggregate(maximo=Max("numero"))["maximo"] or 0
         return VersionArticulo.objects.create(
             articulo=articulo,
