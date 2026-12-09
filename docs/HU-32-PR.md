@@ -37,20 +37,20 @@ El contrato completo y los ejemplos están en [HU-32-version-final.md](HU-32-ver
 
 ## Cómo probar
 
-1. `python manage.py test articulos.test_version_final` → 13 pruebas en OK.
-2. `python manage.py test` → en la corrida general se intentaron 526 pruebas;
-   hubo 5 errores porque el entorno no tiene instalado `supabase`, requerido
-   por pruebas existentes que importan `supabase.create_client`; 1 prueba quedó
-   omitida. La prueba específica de HU-32 pasó después de esa corrida.
+1. `python manage.py test articulos.test_version_final articulos.test_version_corregida revisiones.test_aval_presentacion`
+   → 42 pruebas en OK; 1 prueba quedó omitida.
+2. La suite completa no se volvió a ejecutar después del rebase. En la última
+   corrida previa se intentaron 526 pruebas y hubo 5 errores por la dependencia
+   `supabase` ausente en el entorno, además de 1 prueba omitida.
 3. `makemigrations --check --dry-run`, `manage.py check`, `compileall` y
    `git diff --check` → OK.
 
 ## Checklist
 
-- [x] Rama `JCV/HU-32-backend` creada desde `main` local.
+- [x] Rama `JCV/HU-32-backend` rebasada sobre `origin/main` (`3229cf2`).
 - [x] Código documentado en español.
 - [x] Pruebas para caso exitoso, `401`, `403`, `400` y fallos de persistencia.
 - [x] Migración incluida.
 - [ ] Suite completa sin errores: bloqueada por la dependencia `supabase` ausente.
-- [ ] `main` actualizado desde origin: no fue posible por fallo de resolución de GitHub.
-- [ ] Push y Pull Request: pendientes de acceso al remoto.
+- [ ] Suite completa ejecutada después del rebase.
+- [ ] Push y Pull Request: pendientes; no se hicieron durante esta resolución.
