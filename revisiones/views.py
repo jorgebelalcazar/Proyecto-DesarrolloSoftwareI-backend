@@ -42,6 +42,7 @@ from .aval import (
 from .evaluacion import registrar_evaluacion
 from .filters import RevisionFilter
 from .models import Aval, Revision
+from .no_seleccionado import evaluar_no_seleccionados
 from .serializers import (
     AsignacionManualSerializer,
     RegistrarAvalSerializer,
@@ -448,3 +449,47 @@ class AvalPublicacionView(AvalView):
     """
 
     tipo = Aval.Tipo.PUBLICACION
+
+# ===========================================================================
+# HU-34: CIERRE AUTOMÁTICO DE ARTÍCULOS COMO NO_SELECCIONADO
+# ===========================================================================
+class EvaluarNoSeleccionadosView(APIView):
+    """
+    POST /api/revisiones/evaluar-no-seleccionados/   (HU-34.1a y HU-34.1b)
+
+    Evalúa los artículos de la edición vigente (o el artículo indicado en
+    {"articulo_id": <int>}) y cambia automáticamente a NO_SELECCIONADO aquellos
+    cuyo plazo de corrección o versión final venció sin entrega, o que
+    acumulan 2 o más avales DENEGADOS, registrando el motivo en historial_estado.
+
+    Quién puede usarlo: un miembro del Comité Científico (rol activo COMITE).
+
+    Respuestas:
+    - 200 OK:           resumen de artículos evaluados y lista de artículos
+                        actualizados a NO_SELECCIONADO con su motivo.
+    - 400 Bad Request:  no hay edición vigente o "articulo_id" no es entero positivo.
+    - 401 Unauthorized: no se envió un token válido.
+    - 403 Forbidden:    el rol activo no es COMITE.
+    - 404 Not Found:    si se envió "articulo_id" y no existe ese artículo.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def post(self, request):
+        articulo_id = request.data.get("articulo_id") if isinstance(request.data, dict) else None
+        if articulo_id is not None:
+            if isinstance(articulo_id, bool) or not isinstance(articulo_id, int) or articulo_id < 1:
+                from .excepciones import EvaluacionNoSeleccionadoNoDisponible
+
+                raise EvaluacionNoSeleccionadoNoDisponible(
+                    "El campo 'articulo_id' debe ser un entero positivo."
+                )
+
+        conferencia = Conferencia.objects.vigente() if articulo_id is None else None
+        resultado = evaluar_no_seleccionados(
+            conferencia=conferencia,
+            usuario=request.user,
+            articulo_id=articulo_id,
+        )
+        return Response(resultado, status=status.HTTP_200_OK)

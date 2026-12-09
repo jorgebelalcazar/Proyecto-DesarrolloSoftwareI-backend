@@ -11,6 +11,7 @@ from django.urls import path
 
 from .views import (
     AsignacionAutomaticaView,
+    EvaluarNoSeleccionadosView,
     MisAsignacionesView,
     RegistrarEvaluacionView,
     RevisionDetalleView,
@@ -30,4 +31,7 @@ urlpatterns = [
 
     # POST /api/revisiones/{id}/evaluar/   (HU-28) El jurado entrega su evaluación.
     path("<int:pk>/evaluar/", RegistrarEvaluacionView.as_view(), name="evaluar"),
+
+    # POST /api/revisiones/evaluar-no-seleccionados/   (HU-34) Cierre por plazo vencido o >=2 avales denegados.
+    path("evaluar-no-seleccionados/", EvaluarNoSeleccionadosView.as_view(), name="evaluar-no-seleccionados"),
 ]
