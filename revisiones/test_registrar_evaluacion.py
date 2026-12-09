@@ -311,6 +311,11 @@ class EvaluacionesSimultaneasTests(TransactionTestCase):
     de los dos ve las 3 completadas: el veredicto de la HU-29 se dispara.
     Se ejecuta con PostgreSQL (SQLite no bloquea filas).
     """
+    
+    # TransactionTestCase vacía la base de datos al terminar, incluidos los
+    # roles y las líneas temáticas que cargan las migraciones. Con esto se
+    # restauran al empezar, sin importar qué prueba corrió antes.
+    serialized_rollback = True
 
     def test_uno_de_los_dos_ve_las_3_completadas(self):
         conferencia = crear_conferencia()
