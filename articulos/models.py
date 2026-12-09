@@ -363,6 +363,11 @@ class VersionArticulo(models.Model):
     # Ruta del archivo dentro del bucket, por ejemplo "articulos/7/<uuid>.pdf".
     ruta_pdf = models.CharField("ruta del PDF", max_length=500)
 
+    # El formato de cesión se almacena por separado para la versión FINAL.
+    ruta_copyright = models.CharField(
+        "ruta del copyright", max_length=500, blank=True, default=""
+    )
+
     # Nombre con el que el autor subió el archivo, por ejemplo "manuscrito.pdf".
     # En el bucket el archivo se guarda con un UUID; este nombre es el que ve
     # el usuario en el historial de versiones (HU-24, criterio 2).
@@ -371,6 +376,13 @@ class VersionArticulo(models.Model):
     # Peso del archivo en bytes, para mostrarlo en el historial (HU-24).
     # Es NULL en las versiones subidas antes de la HU-23.
     tamano_bytes = models.PositiveIntegerField("tamaño en bytes", null=True, blank=True)
+
+    nombre_copyright = models.CharField(
+        "nombre del copyright", max_length=255, blank=True, default=""
+    )
+    tamano_copyright_bytes = models.PositiveIntegerField(
+        "tamaño del copyright en bytes", null=True, blank=True
+    )
 
     fecha_subida = models.DateTimeField("fecha de subida", auto_now_add=True)
 
@@ -398,6 +410,19 @@ class VersionArticulo(models.Model):
                 condition=Q(tamano_bytes__isnull=True)
                 | Q(tamano_bytes__gte=1, tamano_bytes__lte=10 * 1024 * 1024),
                 name="ck_version_articulo_tamano_max_10mb",
+            ),
+            models.CheckConstraint(
+                condition=Q(tamano_copyright_bytes__isnull=True)
+                | Q(
+                    tamano_copyright_bytes__gte=1,
+                    tamano_copyright_bytes__lte=10 * 1024 * 1024,
+                ),
+                name="ck_version_copyright_tamano_max_10mb",
+            ),
+            models.UniqueConstraint(
+                fields=["articulo"],
+                condition=Q(tipo="FINAL"),
+                name="uk_version_articulo_final",
             ),
         ]
 

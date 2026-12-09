@@ -1,5 +1,5 @@
 """
-Conexión con Supabase Storage para los PDF de los artículos (HU-16, HU-19 y HU-24).
+Conexión con Supabase Storage para los PDF de los artículos (HU-16, HU-19, HU-24 y HU-32).
 
 Los PDF se guardan en un bucket PRIVADO: nadie puede abrirlos con una URL
 pública. Django se conecta con la llave "service_role", que tiene permisos
@@ -14,6 +14,7 @@ Variables del .env (ver .env.example):
   SUPABASE_STORAGE_BUCKET      nombre del bucket privado (por defecto "articulos")
 """
 
+import logging
 from uuid import uuid4
 
 from django.conf import settings
@@ -21,6 +22,7 @@ from django.core.exceptions import ImproperlyConfigured
 
 # Vigencia de los enlaces firmados para ver un PDF (HU-19): 15 minutos.
 VIGENCIA_URL_FIRMADA_SEGUNDOS = 15 * 60
+logger = logging.getLogger(__name__)
 
 
 def _bucket():
@@ -60,6 +62,37 @@ def subir_pdf_articulo(articulo_id, archivo):
         file=archivo.read(),
         file_options={"content-type": "application/pdf", "upsert": "false"},
     )
+    return ruta
+
+
+def subir_pdf_publicacion(articulo_id, tipo, archivo):
+    """
+    Sube un PDF final o de copyright a su carpeta privada y devuelve su ruta.
+
+    El nombre UUID evita colisiones y no usa el nombre original. Si la respuesta
+    de Storage falla de forma ambigua, intenta borrar la ruta que pudo alcanzar
+    a crearse antes de propagar el error a la vista.
+    """
+    carpetas = {"final": "final", "copyright": "copyright"}
+    if tipo not in carpetas:
+        raise ValueError("El tipo de documento de publicación no es válido.")
+
+    ruta = f"articulos/{articulo_id}/{carpetas[tipo]}/{uuid4()}.pdf"
+    archivo.seek(0)
+    bucket = _bucket()
+    try:
+        bucket.upload(
+            path=ruta,
+            file=archivo.read(),
+            file_options={"content-type": "application/pdf", "upsert": "false"},
+        )
+    except Exception:
+        # Ante una respuesta de red ambigua, limpia una posible carga parcial.
+        try:
+            bucket.remove([ruta])
+        except Exception:
+            logger.exception("No se pudo limpiar la carga parcial %s.", ruta)
+        raise
     return ruta
 
 
