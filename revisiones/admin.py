@@ -8,7 +8,7 @@ aplican a lo que se guarde desde aquí.
 
 from django.contrib import admin
 
-from .models import Calificacion, Revision
+from .models import Aval, Calificacion, Revision
 
 
 class CalificacionInline(admin.TabularInline):
@@ -34,3 +34,12 @@ class RevisionAdmin(admin.ModelAdmin):
     raw_id_fields = ("articulo", "revisor", "asignado_por")
 
     inlines = (CalificacionInline,)
+
+@admin.register(Aval)
+class AvalAdmin(admin.ModelAdmin):
+    """Avales de presentación (HU-31) y publicación (HU-33), para auditar."""
+
+    list_display = ("revision", "tipo", "decision", "fecha")
+    list_filter = ("tipo", "decision")
+    search_fields = ("revision__articulo__titulo", "revision__revisor__correo")
+    raw_id_fields = ("revision",)

@@ -4,7 +4,7 @@ Rutas del dominio de artículos. Se montan bajo /api/articulos/ en config/urls.p
 
 from django.urls import path
 
-from revisiones.views import JuradosArticuloView, AvalPresentacionView
+from revisiones.views import AvalPresentacionView, JuradosArticuloView
 
 from .views import (
     ArticuloDetalleView,
@@ -12,6 +12,7 @@ from .views import (
     CoautoresArticuloView,
     DeshabilitarArticuloView,
     MisArticulosView,
+    VersionCorregidaView,
     VersionesArticuloView,
 )
 
@@ -35,6 +36,13 @@ urlpatterns = [
     # Historial de versiones del PDF; carga del PDF inicial y sus reemplazos.
     path("<int:pk>/versiones/", VersionesArticuloView.as_view(), name="versiones"),
 
+    # POST /api/articulos/{id}/version-corregida/ (HU-30).
+    path(
+        "<int:pk>/version-corregida/",
+        VersionCorregidaView.as_view(),
+        name="version-corregida",
+    ),
+
     # PATCH /api/articulos/{id}/deshabilitar/   (HU-21) Retiro por el comité.
     path("<int:pk>/deshabilitar/", DeshabilitarArticuloView.as_view(), name="deshabilitar"),
 
@@ -43,5 +51,6 @@ urlpatterns = [
     path("<int:pk>/evaluadores/", JuradosArticuloView.as_view(), name="evaluadores"),
 
     # POST /api/articulos/{id}/aval-presentacion/   (HU-31) Aval de presentación.
+    # La vista está en la app revisiones: solo los 3 jurados del artículo avalan.
     path("<int:pk>/aval-presentacion/", AvalPresentacionView.as_view(), name="aval-presentacion"),
 ]

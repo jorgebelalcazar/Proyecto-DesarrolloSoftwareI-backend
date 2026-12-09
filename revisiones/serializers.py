@@ -7,6 +7,8 @@ Serializadores del proceso de revisión y arbitraje.
   - RevisionBandejaSerializer (HU-27): una fila de la bandeja del jurado.
   - RevisionDetalleSerializer (HU-27 y HU-28): la revisión abierta, con el
     resumen del artículo y la rúbrica que el jurado debe calificar.
+  - RegistrarAvalSerializer (HU-31 y HU-33): la decisión y los comentarios
+    de un aval. Las reglas del estado y la mayoría están en aval.py.
 
 Los serializadores de la bandeja NO se conectan con Supabase: los enlaces
 firmados llegan ya calculados en el contexto ("urls"), todos en una sola
@@ -18,7 +20,7 @@ from rest_framework import serializers
 
 from articulos.almacenamiento import VIGENCIA_URL_FIRMADA_SEGUNDOS
 
-from .models import Revision
+from .models import Aval, Revision
 from .reglas import JURADOS_POR_ARTICULO
 
 
@@ -230,10 +232,28 @@ class RegistrarEvaluacionSerializer(serializers.Serializer):
         return items
 
 
-class AvalPresentacionSerializer(serializers.Serializer):
-    """Valida la decisión del jurado al avalar la versión corregida."""
+# ===========================================================================
+# HU-31 y HU-33: AVALES
+# ===========================================================================
+class RegistrarAvalSerializer(serializers.Serializer):
+    """
+    Aval que registra el jurado en una fase (HU-31.2b y HU-33.2b).
 
-    DECISIONES_VALIDAS = ("ACEPTADO", "RECHAZADO")
+    Entrada (JSON):
+      {"decision": "OTORGADO", "comentarios": "Atendió todas las observaciones."}
 
-    decision = serializers.ChoiceField(choices=DECISIONES_VALIDAS)
-    comentarios = serializers.CharField(required=False, allow_blank=True, default="")
+    Los comentarios son obligatorios en las dos decisiones: el autor y el
+    Comité necesitan saber por qué se otorgó o se negó el aval.
+    """
+
+    decision = serializers.ChoiceField(
+        choices=Aval.Decision.choices,
+        error_messages={"invalid_choice": "La decisión debe ser OTORGADO o DENEGADO."},
+    )
+    comentarios = serializers.CharField(
+        trim_whitespace=True,
+        error_messages={
+            "blank": "Los comentarios del aval son obligatorios.",
+            "required": "Los comentarios del aval son obligatorios.",
+        },
+    )

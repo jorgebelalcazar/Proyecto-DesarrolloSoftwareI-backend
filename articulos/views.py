@@ -15,6 +15,7 @@ import logging
 
 from django.db import IntegrityError, transaction
 from django.db.models import Max
+from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
 from rest_framework.filters import SearchFilter
@@ -31,8 +32,9 @@ from .excepciones import (
     ArticuloNoEditable,
     DeshabilitacionNoPermitida,
     VersionSimultanea,
+    VersionCorregidaNoPermitida,
 )
-from .filters import ArticuloCatalogoFilter, ArticuloFilter
+from .filters import ArticuloCatalogoFilter, ArticuloFilter, OrdenEstable
 from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo
 from .permisos import EsAutorResponsable, PuedeVerArticulo
 from .serializers import (
@@ -47,6 +49,7 @@ from .serializers import (
     EditarArticuloSerializer,
     HistorialVersionSerializer,
     SubirVersionInicialSerializer,
+    SubirVersionCorregidaSerializer,
     VersionArticuloSerializer,
     guardar_coautores,
 )
@@ -70,14 +73,19 @@ class ArticulosView(generics.ListCreateAPIView):
         - ?linea_tematica=1
         - ?estado=POSTULADO
         - ?autor=5               id del autor responsable
-        - ?search=redes          texto parcial en título, resumen o palabras clave
+        - ?search=redes          texto parcial en título, resumen, palabras
+                                 clave, nombre del autor responsable o de un coautor
+        - ?ordering=titulo       orden: titulo, fecha_postulacion o estado
+                                 ("-" delante = descendente; por defecto,
+                                 -fecha_postulacion)
         - ?page=2&page_size=20
 
     Respuestas:
       - 200 OK:           GET; página de artículos (count, next, previous, results).
       - 201 Created:      POST; el artículo creado, con sus coautores.
       - 400 Bad Request:  POST con un campo inválido o la postulación cerrada;
-                          GET con un filtro de valor inexistente.
+                          GET con un filtro de valor inexistente o un
+                          ?ordering= que no está permitido.
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no corresponde a la operación.
     """
@@ -87,10 +95,24 @@ class ArticulosView(generics.ListCreateAPIView):
     # Rol activo por operación; lo revisa RequiereRolActivo.
     permission_classes = [RequiereRolActivo]
 
-    # Filtros exactos (HU-18.2) y búsqueda parcial por texto, sin importar mayúsculas.
-    filter_backends = [DjangoFilterBackend, SearchFilter]
+    # Filtros exactos (HU-18.2), búsqueda parcial por texto sin importar
+    # mayúsculas, y orden con desempate por id.
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrdenEstable]
     filterset_class = ArticuloCatalogoFilter
-    search_fields = ["titulo", "resumen", "palabras_clave"]
+
+    # Cada palabra buscada debe aparecer en ALGUNO de estos campos: "Ana Gómez"
+    # encuentra a quien tenga "Ana" en el nombre y "Gómez" en el apellido.
+    # Los coautores son varios por artículo; SearchFilter evita que un
+    # artículo salga repetido (usa EXISTS en lugar de un JOIN).
+    search_fields = [
+        "titulo", "resumen", "palabras_clave",
+        "autor_responsable__nombres", "autor_responsable__apellidos",
+        "coautores__nombre_completo",
+    ]
+
+    # Campos por los que se puede ordenar, y el orden por defecto.
+    ordering_fields = ["titulo", "fecha_postulacion", "estado"]
+    ordering = ["-fecha_postulacion"]
 
     @property
     def roles_permitidos(self):
@@ -378,6 +400,103 @@ class VersionesArticuloView(generics.GenericAPIView):
             raise
 
         return Response(VersionArticuloSerializer(version).data, status=status.HTTP_201_CREATED)
+
+
+class VersionCorregidaView(generics.GenericAPIView):
+    """
+    POST /api/articulos/{id}/version-corregida/ (HU-30).
+
+    Permite que el autor responsable suba un PDF corregido de un artículo
+    aprobado, hasta el límite de corrección de su conferencia.
+
+    Entrada (multipart/form-data): campo "archivo" con PDF de hasta 10 MB.
+    Requiere token JWT y rol activo AUTOR en X-Rol-Activo.
+
+    Respuestas:
+      - 201 Created: versión CORRECCION registrada.
+      - 400 Bad Request: artículo no aprobado, plazo vencido o PDF inválido.
+      - 401 Unauthorized: token ausente o inválido.
+      - 403 Forbidden: rol no autorizado o usuario no responsable.
+      - 404 Not Found: artículo inexistente.
+      - 503 Service Unavailable: Supabase no disponible.
+    """
+
+    queryset = Articulo.objects.select_related("conferencia")
+    serializer_class = SubirVersionCorregidaSerializer
+    parser_classes = [MultiPartParser]
+    permission_classes = [RequiereRolActivo, EsAutorResponsable]
+    roles_permitidos = [Rol.Nombre.AUTOR]
+    http_method_names = ["post", "options"]
+
+    def post(self, request, pk):
+        # Paso 1: buscar el artículo y aplicar rol activo y titularidad (403/404).
+        articulo = self.get_object()
+
+        # Paso 2: validar estado y plazo antes de procesar o almacenar el PDF.
+        validar_articulo_para_version_corregida(articulo)
+
+        # Paso 3: DRF valida archivo obligatorio, MIME, tamaño y firma (400).
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        archivo = serializer.validated_data["archivo"]
+
+        # Paso 4: subir a la carpeta privada existente, con una ruta UUID única.
+        try:
+            ruta = subir_pdf_articulo(articulo.id, archivo)
+        except Exception as error:
+            logger.exception("No se pudo subir el PDF corregido del artículo %s.", articulo.id)
+            raise AlmacenamientoNoDisponible() from error
+
+        # Paso 5: registrar bajo bloqueo; ante cualquier fallo se compensa la carga.
+        try:
+            version = registrar_version_corregida(articulo.id, ruta, archivo)
+        except IntegrityError as error:
+            borrar_pdf_huerfano(ruta)
+            raise VersionSimultanea() from error
+        except Exception:
+            borrar_pdf_huerfano(ruta)
+            raise
+
+        return Response(VersionArticuloSerializer(version).data, status=status.HTTP_201_CREATED)
+
+
+def validar_articulo_para_version_corregida(articulo):
+    """Exige estado APROBADO y fecha actual no posterior al límite de corrección (HU-30)."""
+    if articulo.estado != Articulo.Estado.APROBADO:
+        raise VersionCorregidaNoPermitida(
+            "Solo los artículos aprobados pueden recibir una versión corregida."
+        )
+    limite = articulo.conferencia.limite_correccion
+    if limite is None:
+        raise VersionCorregidaNoPermitida(
+            "El artículo no tiene una fecha límite de corrección válida."
+        )
+    if timezone.now() > limite:
+        raise VersionCorregidaNoPermitida(
+            "El plazo para subir la versión corregida ya venció."
+        )
+
+
+def registrar_version_corregida(articulo_id, ruta, archivo):
+    """Registra una versión CORRECCION con número consecutivo bajo bloqueo de artículo (HU-30)."""
+    with transaction.atomic():
+        articulo = (
+            Articulo.objects.select_for_update(of=("self",))
+            .select_related("conferencia")
+            .get(pk=articulo_id)
+        )
+        # Revalidar bajo bloqueo porque el estado o el plazo pueden cambiar
+        # mientras Supabase recibe el archivo.
+        validar_articulo_para_version_corregida(articulo)
+        ultimo = articulo.versiones.aggregate(maximo=Max("numero"))["maximo"] or 0
+        return VersionArticulo.objects.create(
+            articulo=articulo,
+            tipo=VersionArticulo.Tipo.CORRECCION,
+            numero=ultimo + 1,
+            ruta_pdf=ruta,
+            nombre_archivo=archivo.name[:255],
+            tamano_bytes=archivo.size,
+        )
 
 
 def registrar_version_inicial(articulo_id, ruta, archivo):

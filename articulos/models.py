@@ -50,11 +50,26 @@ class Articulo(models.Model):
     """
 
     class Estado(models.TextChoices):
+        """
+        Ciclo de vida del artículo:
+
+            POSTULADO -> EN_REVISION -> APROBADO -> CON_AVAL_PRESENTACION -> CON_AVAL_PUBLICACION
+                                     -> RECHAZADO
+            APROBADO o CON_AVAL_PRESENTACION -> NO_SELECCIONADO (2 de 3 jurados niegan el
+                                                aval, o vence el plazo sin entrega: HU-34)
+            Cualquier estado -> DESHABILITADO (retiro por el Comité, HU-21)
+
+        Los códigos van en mayúsculas y sin espacios ni tildes, como los demás:
+        son los que viajan en la API y se guardan en la base de datos.
+        """
+
         POSTULADO = "POSTULADO", "Postulado"
         EN_REVISION = "EN_REVISION", "En revisión"
         APROBADO = "APROBADO", "Aprobado"
-        CON_AVAL_PRESENTACION = "CON AVAL PARA PRESENTACIÓN", "Con aval para presentación"
+        CON_AVAL_PRESENTACION = "CON_AVAL_PRESENTACION", "Con aval para presentación"
+        CON_AVAL_PUBLICACION = "CON_AVAL_PUBLICACION", "Con aval para publicación"
         RECHAZADO = "RECHAZADO", "Rechazado"
+        NO_SELECCIONADO = "NO_SELECCIONADO", "No seleccionado"
         DESHABILITADO = "DESHABILITADO", "Deshabilitado"
 
     # --- Relaciones ---------------------------------------------------------
@@ -210,7 +225,6 @@ class Articulo(models.Model):
             estado_nuevo=nuevo_estado,
             observacion=observacion,
         )
-
 # ---------------------------------------------------------------------------
 # HISTORIAL DE ESTADOS DEL ARTÍCULO
 # ---------------------------------------------------------------------------
