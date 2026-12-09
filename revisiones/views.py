@@ -10,12 +10,17 @@ import logging
 
 from django.db.models import Case, IntegerField, Value, When
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from articulos.almacenamiento import crear_url_firmada_pdf, crear_urls_firmadas_pdf
+from articulos.almacenamiento import (
+    VIGENCIA_URL_FIRMADA_SEGUNDOS,
+    crear_url_firmada_pdf,
+    crear_urls_firmadas_pdf,
+)
 from articulos.models import Articulo
 from conferencias.models import Conferencia
 from core.paginacion import PaginacionEstandar
@@ -27,8 +32,13 @@ from .asignacion import (
     asignar_jurados_manualmente,
     datos_asignacion_manual,
 )
-from .evaluacion import registrar_evaluacion
-from .aval import registrar_aval, revision_del_jurado
+from .aval import (
+    aval_a_dict,
+    conteo_de_avales,
+    registrar_aval,
+    revision_del_jurado,
+    version_para_aval,
+)
 from .evaluacion import registrar_evaluacion
 from .filters import RevisionFilter
 from .models import Aval, Revision
@@ -297,39 +307,71 @@ class RegistrarEvaluacionView(APIView):
 
 
 # ===========================================================================
-# HU-31: AVAL DE PRESENTACIÓN
+# HU-31 Y HU-33: AVALES DE PRESENTACIÓN Y DE PUBLICACIÓN
 # ===========================================================================
-class AvalPresentacionView(APIView):
+class AvalView(APIView):
     """
-    POST /api/articulos/{id}/aval-presentacion/   (HU-31.1a y HU-31.1b)
+    Base de los dos avales: GET para revisar los documentos y POST para avalar.
 
-    Uno de los 3 jurados que evaluaron el artículo revisa la versión
-    corregida (HU-30) y registra su aval para la presentación.
+    Cada fase define su "tipo" (PRESENTACION o PUBLICACION). Las reglas de
+    cada una (estado, PDF que se revisa, mayoría) están en revisiones/aval.py.
 
-    Entrada (JSON):
-      {"decision": "OTORGADO" | "DENEGADO", "comentarios": "..."}
+    Quién puede usarlo: SOLO los 3 jurados que evaluaron el artículo, con el
+    rol activo COMITE. El autor, otro miembro del Comité o el Administrador
+    reciben 403.
 
-    Con 2 de 3 avales otorgados, el artículo pasa a CON_AVAL_PRESENTACION;
-    con 2 de 3 denegados, a NO_SELECCIONADO (HU-34). Las reglas están en
-    revisiones/aval.py.
+    GET: lo que el jurado necesita para decidir:
+      {"articulo": {"id", "titulo", "estado", "estado_nombre"},
+       "fase": "PUBLICACION",
+       "documentos": {"version": 4, "tipo": "FINAL", "fecha_subida": "...",
+                      "pdf": {"nombre", "tamano_bytes", "url", "vence_en_segundos"},
+                      "copyright": {... igual ...} o null},
+       "mi_aval": null o {"id", "tipo", "decision", "comentarios", "fecha"},
+       "conteo": {"otorgados", "denegados", "registrados", "jurados", "mayoria_requerida"}}
+      "documentos" es null si el autor aún no ha subido el PDF de la fase.
+      Los enlaces son firmados y vencen a los 15 minutos; si Supabase no
+      responde, salen con "url": null y el error queda en el log.
 
-    Quién puede usarlo: los jurados del artículo, con el rol activo COMITE.
+    POST (JSON): {"decision": "OTORGADO" | "DENEGADO", "comentarios": "..."}
+      Con 2 de 3 avales otorgados, el artículo avanza de estado; con 2 de 3
+      denegados, pasa a NO_SELECCIONADO (HU-34). El cambio queda en el
+      historial de estados.
 
     Respuestas:
-      - 201 Created:      el aval, el estado del artículo y el conteo:
-          {"aval": {...}, "articulo": {"id", "estado", "estado_nombre"},
-           "conteo": {"otorgados", "denegados", "registrados", "jurados", "mayoria_requerida"}}
-      - 400 Bad Request:  decisión inválida o comentarios vacíos (error en el
-                          campo); o el artículo no está APROBADO, la fase ya
-                          terminó, falta la versión corregida o el jurado ya
-                          registró su aval ("detail").
+      - 200 OK:           GET: los documentos, el aval del jurado y el conteo.
+      - 201 Created:      POST: el aval, el estado del artículo y el conteo.
+      - 400 Bad Request:  POST: decisión inválida o comentarios vacíos (error
+                          en el campo); o el artículo no está en el estado de
+                          la fase, falta el PDF o el jurado ya registró su
+                          aval ("detail").
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no es COMITE, o no es jurado de este artículo.
       - 404 Not Found:    no existe un artículo con ese id.
     """
 
+    tipo = None  # lo define cada fase
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
+
+    def get(self, request, pk):
+        # Paso 1: 404 o 403.
+        revision = revision_del_jurado(pk, request.user)
+        articulo = revision.articulo
+
+        # Paso 2: el PDF vigente de la fase con sus enlaces, el aval del jurado y el conteo.
+        version = version_para_aval(articulo, self.tipo)
+        return Response({
+            "articulo": {
+                "id": articulo.id,
+                "titulo": articulo.titulo,
+                "estado": articulo.estado,
+                "estado_nombre": articulo.get_estado_display(),
+            },
+            "fase": self.tipo,
+            "documentos": documentos_firmados(version),
+            "mi_aval": aval_a_dict(revision.avales.filter(tipo=self.tipo).first()),
+            "conteo": conteo_de_avales(articulo, self.tipo),
+        })
 
     def post(self, request, pk):
         # Paso 1: 404 o 403 antes de mirar los datos.
@@ -340,5 +382,69 @@ class AvalPresentacionView(APIView):
         serializer.is_valid(raise_exception=True)
 
         # Paso 3: estado, PDF, aval único y mayoría (400), bajo bloqueo.
-        resultado = registrar_aval(pk, request.user, Aval.Tipo.PRESENTACION, serializer.validated_data)
+        resultado = registrar_aval(pk, request.user, self.tipo, serializer.validated_data)
         return Response(resultado, status=status.HTTP_201_CREATED)
+
+
+def documentos_firmados(version):
+    """
+    Los PDF de la versión con enlaces firmados y temporales, o None si no hay versión.
+
+    El PDF y el copyright (si la versión lo tiene) se firman en UNA sola
+    llamada a Supabase. La ruta del bucket nunca sale en la respuesta.
+    """
+    if version is None:
+        return None
+
+    rutas = [version.ruta_pdf] + ([version.ruta_copyright] if version.ruta_copyright else [])
+    try:
+        urls = crear_urls_firmadas_pdf(rutas)
+    except Exception:
+        logger.exception("No se pudieron firmar los documentos del artículo %s.", version.articulo_id)
+        urls = {}
+
+    def archivo(ruta, nombre, tamano):
+        url = urls.get(ruta)
+        return {
+            "nombre": nombre,
+            "tamano_bytes": tamano,
+            "url": url,
+            "vence_en_segundos": VIGENCIA_URL_FIRMADA_SEGUNDOS if url else None,
+        }
+
+    return {
+        "version": version.numero,
+        "tipo": version.tipo,
+        "fecha_subida": timezone.localtime(version.fecha_subida),
+        "pdf": archivo(version.ruta_pdf, version.nombre_archivo, version.tamano_bytes),
+        "copyright": (
+            archivo(version.ruta_copyright, version.nombre_copyright, version.tamano_copyright_bytes)
+            if version.ruta_copyright else None
+        ),
+    }
+
+
+class AvalPresentacionView(AvalView):
+    """
+    GET y POST /api/articulos/{id}/aval-presentacion/   (HU-31)
+
+    Los jurados revisan la versión CORRECCION (HU-30) de un artículo APROBADO.
+    Con 2 de 3 avales otorgados, pasa a CON_AVAL_PRESENTACION.
+    Ver AvalView para el formato y las respuestas.
+    """
+
+    tipo = Aval.Tipo.PRESENTACION
+
+
+class AvalPublicacionView(AvalView):
+    """
+    GET y POST /api/articulos/{id}/aval-publicacion/   (HU-33)
+
+    Los jurados revisan la versión FINAL y el formato de copyright (HU-32) de
+    un artículo CON_AVAL_PRESENTACION (criterio 1). Con 2 de 3 avales
+    otorgados, pasa a CON_AVAL_PUBLICACION (criterio 2); el GET entrega los
+    dos PDF con enlaces firmados y temporales (criterio 3).
+    Ver AvalView para el formato y las respuestas.
+    """
+
+    tipo = Aval.Tipo.PUBLICACION

@@ -9,7 +9,10 @@ comparten este motor y solo cambia su configuración (FASES):
   |---------------|-----------------------|--------------------------|-------------------------|
   | PRESENTACION  | APROBADO              | versión CORRECCION       | CON_AVAL_PRESENTACION   |
   | PUBLICACION   | CON_AVAL_PRESENTACION | versión FINAL + copyright| CON_AVAL_PUBLICACION    |
-                                                  (la agrega la HU-33)
+
+La versión FINAL siempre trae su copyright: la base de datos no admite una
+FINAL sin él (ck_version_copyright_solo_en_final, HU-32). Por eso, si existe
+la versión FINAL, existen los dos PDF que exige la HU-33 (criterio 1).
 
 En las dos fases, 2 avales DENEGADOS pasan el artículo a NO_SELECCIONADO
 (HU-34, criterio b): la mayoría ya decidió y el tercer voto no cambia nada.
@@ -57,7 +60,15 @@ FASES = {
         version_requerida=VersionArticulo.Tipo.CORRECCION,
         falta_version="El autor todavía no ha subido la versión corregida (HU-30).",
     ),
-    # La fase PUBLICACION la agrega la HU-33, con la versión FINAL y el copyright.
+    Aval.Tipo.PUBLICACION: Fase(
+        nombre="publicación",
+        estado_requerido=Articulo.Estado.CON_AVAL_PRESENTACION,
+        estado_si_otorgan=Articulo.Estado.CON_AVAL_PUBLICACION,
+        version_requerida=VersionArticulo.Tipo.FINAL,
+        falta_version=(
+            "El autor todavía no ha subido la versión final y el formato de copyright (HU-32)."
+        ),
+    ),
 }
 
 
@@ -67,14 +78,41 @@ def revision_del_jurado(articulo_id, usuario):
 
       - 404 si el artículo no existe;
       - 403 si el usuario no es uno de los 3 jurados que lo evaluaron
-        (HU-31, criterio 1): ni otro miembro del Comité ni el autor.
+        (HU-31 y HU-33, criterio 1): ni otro miembro del Comité ni el autor.
     """
     if not Articulo.objects.filter(pk=articulo_id).exists():
         raise NotFound("No existe un artículo con ese id.")
     revision = Revision.objects.filter(articulo_id=articulo_id, revisor=usuario).first()
     if revision is None:
-        raise PermissionDenied("Solo los jurados que evaluaron este artículo pueden registrar su aval.")
+        raise PermissionDenied(
+            "Solo los jurados que evaluaron este artículo pueden ver o registrar su aval."
+        )
     return revision
+
+
+def version_para_aval(articulo, tipo):
+    """
+    La versión que revisan los jurados en la fase, o None si el autor no la ha subido.
+
+    Es la MÁS RECIENTE del tipo de la fase: el autor puede reemplazarla hasta
+    el primer aval (HU-30 y HU-32), así que todos los jurados avalan la misma.
+    """
+    return (
+        articulo.versiones.filter(tipo=FASES[tipo].version_requerida).order_by("-numero").first()
+    )
+
+
+def aval_a_dict(aval):
+    """El aval con el formato de la respuesta, o None si el jurado aún no lo registra."""
+    if aval is None:
+        return None
+    return {
+        "id": aval.id,
+        "tipo": aval.tipo,
+        "decision": aval.decision,
+        "comentarios": aval.comentarios,
+        "fecha": timezone.localtime(aval.fecha),
+    }
 
 
 def conteo_de_avales(articulo, tipo):
@@ -115,7 +153,7 @@ def registrar_aval(articulo_id, usuario, tipo, datos):
                 f"{fase.nombre} solo se registra cuando está "
                 f"{Articulo.Estado(fase.estado_requerido).label.upper()}."
             )
-        if not articulo.versiones.filter(tipo=fase.version_requerida).exists():
+        if version_para_aval(articulo, tipo) is None:
             raise AvalNoDisponible(fase.falta_version)
         if Aval.objects.filter(revision=revision, tipo=tipo).exists():
             raise AvalNoDisponible(f"Ya registró su aval de {fase.nombre} para este artículo.")
@@ -146,13 +184,7 @@ def registrar_aval(articulo_id, usuario, tipo, datos):
             )
 
     return {
-        "aval": {
-            "id": aval.id,
-            "tipo": aval.tipo,
-            "decision": aval.decision,
-            "comentarios": aval.comentarios,
-            "fecha": timezone.localtime(aval.fecha),
-        },
+        "aval": aval_a_dict(aval),
         "articulo": {
             "id": articulo.id,
             "estado": articulo.estado,
