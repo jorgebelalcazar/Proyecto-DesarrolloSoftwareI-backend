@@ -1,250 +1,282 @@
-"""Pruebas del endpoint y registro de la versión corregida (HU-30)."""
+"""
+Pruebas de la versión corregida del artículo (HU-30).
+
+Endpoint: POST /api/articulos/{id}/version-corregida/
+
+Cubren (CP-27a y CP-27b del plan de pruebas):
+  - Carga válida: 201, tipo CORRECCION, número siguiente, sin ruta privada.
+  - Permisos: 401 sin token, 403 con otro rol o para otro autor, 404 si no existe.
+  - Estado: solo APROBADO; cualquier otro estado responde 400 con el motivo.
+  - Plazo: el instante exacto del límite se acepta; después, 400 con la fecha.
+  - Avales: con un aval de presentación registrado ya no se puede reemplazar.
+  - PDF: obligatorio, no vacío, .pdf, application/pdf, firma %PDF y <= 10 MB.
+  - Supabase: si falla, 503 sin registro; si el registro falla, se borra
+    el PDF recién subido (también si un jurado avaló mientras subía).
+"""
 
 from datetime import timedelta
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError
-from django.test import TestCase
 from django.urls import reverse
 from django.utils import timezone
 from rest_framework import status
-from rest_framework.test import APIClient
+from rest_framework.test import APITestCase
 
 from conferencias.models import Conferencia
 from core.models import LineaTematica
-from usuarios.models import Rol, Usuario
+from revisiones.models import Aval, Revision
+from usuarios.models import Rol
 
 from .models import Articulo, VersionArticulo
+from .test_detalle_articulo import crear_usuario
+
+RUTA = "articulos/1/corregido.pdf"
+DIEZ_MB = 10 * 1024 * 1024
 
 
-class VersionCorregidaTests(TestCase):
-    """Cubre permisos, reglas de negocio, PDF y persistencia de HU-30."""
+def archivo_pdf(tamano=20, nombre="corregido.pdf", mime="application/pdf"):
+    """Archivo de prueba que empieza con la firma %PDF."""
+    return SimpleUploadedFile(nombre, b"%PDF-" + b"x" * (tamano - 5), content_type=mime)
+
+
+class VersionCorregidaTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.autor = crear_usuario("autor@ejemplo.com", Rol.Nombre.AUTOR)
+        cls.otro_autor = crear_usuario("otro@ejemplo.com", Rol.Nombre.AUTOR)
+        cls.comite = crear_usuario("comite@ejemplo.com", Rol.Nombre.COMITE)
+        cls.sin_rol = crear_usuario("sin-rol@ejemplo.com")
+        cls.jurado = crear_usuario("jurado@ejemplo.com", Rol.Nombre.COMITE)
 
     def setUp(self):
-        """Prepara usuarios, conferencia, artículo y cliente para cada caso."""
+        # Postulación y revisión cerradas; corrección abierta 2 días más.
         ahora = timezone.now()
-        self.autor = self.crear_usuario("autor-hu30@ejemplo.com", Rol.Nombre.AUTOR)
-        self.otro_autor = self.crear_usuario("otro-hu30@ejemplo.com", Rol.Nombre.AUTOR)
-        self.comite = self.crear_usuario("comite-hu30@ejemplo.com", Rol.Nombre.COMITE)
-        self.sin_rol = self.crear_usuario("sin-rol-hu30@ejemplo.com")
+        hoy = timezone.localdate()
         self.conferencia = Conferencia.objects.create(
-            nombre="Nexo HU-30",
+            nombre="Nexo 2027",
             limite_postulacion=ahora - timedelta(days=30),
             limite_revision=ahora - timedelta(days=10),
             limite_correccion=ahora + timedelta(days=2),
             limite_version_final=ahora + timedelta(days=10),
-            fecha_inicio_evento=timezone.localdate() + timedelta(days=20),
-            fecha_fin_evento=timezone.localdate() + timedelta(days=22),
+            fecha_inicio_evento=hoy + timedelta(days=20),
+            fecha_fin_evento=hoy + timedelta(days=22),
         )
         self.articulo = Articulo.objects.create(
             conferencia=self.conferencia,
             linea_tematica=LineaTematica.objects.get(nombre="Sistemas Inteligentes"),
-            autor_responsable=self.autor,
-            titulo="Artículo corregido",
-            resumen="Resumen de prueba.",
-            palabras_clave="prueba",
+            autor_responsable=self.autor, titulo="Arquitecturas limpias",
+            resumen="Resumen.", palabras_clave="arquitectura",
             estado=Articulo.Estado.APROBADO,
         )
-        self.client = APIClient()
-        self.url = reverse("articulos:version-corregida", args=[self.articulo.id])
-        self.ruta = f"articulos/{self.articulo.id}/hu30-corregido.pdf"
+        self.url = reverse("articulos:version-corregida", args=[self.articulo.pk])
 
-    def crear_usuario(self, correo, *roles):
-        """Crea un usuario de prueba con los roles indicados."""
-        usuario = Usuario.objects.create_user(
-            correo, "ClaveSegura123", nombres="Ana", apellidos="Prueba",
-            afiliacion="Universidad del Valle", pais="Colombia",
+    # ------------------------------------------------------------- Ayudas
+    def subir(self, usuario=None, datos=None, rol=None):
+        """POST como el usuario indicado (por defecto, el autor responsable)."""
+        self.client.force_authenticate(user=usuario or self.autor)
+        extra = {"HTTP_X_ROL_ACTIVO": rol} if rol else {}
+        if datos is None:
+            datos = {"archivo": archivo_pdf()}
+        return self.client.post(self.url, datos, format="multipart", **extra)
+
+    def crear_version(self, numero, tipo=VersionArticulo.Tipo.INICIAL):
+        return VersionArticulo.objects.create(
+            articulo=self.articulo, tipo=tipo, numero=numero,
+            ruta_pdf=f"articulos/1/v{numero}.pdf", tamano_bytes=100,
         )
-        for rol in roles:
-            usuario.asignar_rol(rol)
-        return usuario
 
-    def archivo_pdf(self, tamano=20, nombre="corregido.pdf", mime="application/pdf"):
-        """Construye un archivo de prueba que empieza con la firma PDF."""
-        return SimpleUploadedFile(nombre, b"%PDF-" + b"x" * (tamano - 5), content_type=mime)
-
-    @patch("articulos.views.subir_pdf_articulo")
-    def test_autor_propietario_carga_y_numera_version_corregida(self, subir):
-        """Un PDF válido se almacena y se registra después de versiones previas."""
-        # Preparar: dejar versiones anteriores para comprobar numeración global.
-        subir.return_value = self.ruta
-        VersionArticulo.objects.create(
-            articulo=self.articulo, tipo=VersionArticulo.Tipo.INICIAL, numero=1,
-            ruta_pdf="articulos/1/inicial.pdf", tamano_bytes=100,
+    def registrar_aval(self):
+        """Un jurado ya registró su aval de presentación (HU-31)."""
+        revision = Revision.objects.create(
+            articulo=self.articulo, revisor=self.jurado,
+            estado=Revision.Estado.COMPLETADA, decision=Revision.Decision.ACEPTADO,
+            comentarios="Buen trabajo.", fecha_entrega=timezone.now(),
         )
-        VersionArticulo.objects.create(
-            articulo=self.articulo, tipo=VersionArticulo.Tipo.CORRECCION, numero=2,
-            ruta_pdf="articulos/1/correccion-anterior.pdf", tamano_bytes=120,
+        Aval.objects.create(
+            revision=revision, tipo=Aval.Tipo.PRESENTACION,
+            decision=Aval.Decision.OTORGADO, comentarios="Atendió las observaciones.",
         )
-        self.client.force_authenticate(self.autor)
 
-        # Ejecutar: enviar un PDF correcto con el rol de autor responsable.
-        respuesta = self.client.post(self.url, {"archivo": self.archivo_pdf()}, format="multipart")
+    def versiones(self):
+        return VersionArticulo.objects.filter(articulo=self.articulo)
 
-        # Verificar: respuesta, tipo, siguiente número y ausencia de ruta privada.
+    # ------------------------------------------------ CP-27a: carga válida
+    @patch("articulos.views.subir_pdf_articulo", return_value=RUTA)
+    def test_el_autor_sube_la_correccion_con_el_numero_siguiente(self, subir):
+        self.crear_version(1)
+        self.crear_version(2)
+
+        respuesta = self.subir()
+
         self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
-        version = VersionArticulo.objects.get(articulo=self.articulo, numero=3)
-        self.assertEqual(version.tipo, VersionArticulo.Tipo.CORRECCION)
-        self.assertEqual(version.ruta_pdf, self.ruta)
-        self.assertEqual(version.nombre_archivo, "corregido.pdf")
-        self.assertEqual(respuesta.data["tipo"], VersionArticulo.Tipo.CORRECCION)
-        self.assertNotIn("ruta_pdf", respuesta.data)
+        version = self.versiones().get(numero=3)
+        self.assertEqual(
+            (version.tipo, version.ruta_pdf, version.nombre_archivo, version.tamano_bytes),
+            (VersionArticulo.Tipo.CORRECCION, RUTA, "corregido.pdf", 20),
+        )
+        self.assertEqual((respuesta.data["tipo"], respuesta.data["numero"]), ("CORRECCION", 3))
+        self.assertNotIn("ruta_pdf", respuesta.data)  # el bucket es privado
         subir.assert_called_once()
 
-    def test_requiere_autenticacion_y_rol_autor(self):
-        """La ruta rechaza usuarios anónimos, roles incorrectos y rol ausente."""
-        # Preparar: dejar al cliente sin una sesión autenticada.
-        # Ejecutar: enviar una carga sin token.
-        # Verificar: recibir 401.
+    @patch("articulos.views.subir_pdf_articulo", return_value=RUTA)
+    def test_antes_del_primer_aval_puede_subir_otra_y_se_conservan_las_dos(self, subir):
+        self.crear_version(1)
+
+        self.assertEqual(self.subir().status_code, status.HTTP_201_CREATED)
+        self.assertEqual(self.subir().status_code, status.HTTP_201_CREATED)
+
         self.assertEqual(
-            self.client.post(self.url, {"archivo": self.archivo_pdf()}, format="multipart").status_code,
-            status.HTTP_401_UNAUTHORIZED,
-        )
-        # Ejecutar: probar con un rol COMITE que no está autorizado.
-        self.client.force_authenticate(self.comite)
-        # Verificar: recibir 403.
-        self.assertEqual(
-            self.client.post(self.url, {"archivo": self.archivo_pdf()}, format="multipart").status_code,
-            status.HTTP_403_FORBIDDEN,
-        )
-        # Ejecutar: probar con un usuario autenticado que no tiene rol.
-        self.client.force_authenticate(self.sin_rol)
-        # Verificar: recibir 403.
-        self.assertEqual(
-            self.client.post(self.url, {"archivo": self.archivo_pdf()}, format="multipart").status_code,
-            status.HTTP_403_FORBIDDEN,
+            list(self.versiones().values_list("numero", "tipo")),
+            [(1, "INICIAL"), (2, "CORRECCION"), (3, "CORRECCION")],
         )
 
-    def test_otro_autor_recibe_403(self):
-        """Un autor no puede adjuntar una versión al artículo de otro usuario."""
-        # Preparar: autenticar a un autor distinto del responsable.
-        self.client.force_authenticate(self.otro_autor)
-        # Ejecutar: intentar adjuntar un PDF al artículo ajeno.
-        respuesta = self.client.post(self.url, {"archivo": self.archivo_pdf()}, format="multipart")
-        # Verificar: negar el acceso al recurso.
-        self.assertEqual(respuesta.status_code, status.HTTP_403_FORBIDDEN)
+    @patch("articulos.views.subir_pdf_articulo", return_value=RUTA)
+    def test_acepta_un_pdf_de_exactamente_10_mb(self, subir):
+        respuesta = self.subir(datos={"archivo": archivo_pdf(tamano=DIEZ_MB)})
+
+        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
+        self.assertEqual(self.versiones().get().tamano_bytes, DIEZ_MB)
+
+    # ------------------------------------------------------------- Permisos
+    def test_sin_token_responde_401(self):
+        respuesta = self.client.post(self.url, {"archivo": archivo_pdf()}, format="multipart")
+
+        self.assertEqual(respuesta.status_code, status.HTTP_401_UNAUTHORIZED)
+
+    def test_otro_rol_otro_autor_o_sin_rol_responden_403(self):
+        for usuario in (self.comite, self.otro_autor, self.sin_rol):
+            with self.subTest(usuario=usuario.correo):
+                self.assertEqual(self.subir(usuario).status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(self.versiones().exists())
 
     def test_articulo_inexistente_responde_404(self):
-        """Un artículo inexistente no llega al servicio de almacenamiento."""
-        # Preparar: usar un autor autenticado y un identificador inexistente.
-        self.client.force_authenticate(self.autor)
-        url = reverse("articulos:version-corregida", args=[999999])
-        # Ejecutar: enviar la carga al identificador inexistente.
-        # Verificar: recibir 404.
-        self.assertEqual(
-            self.client.post(url, {"archivo": self.archivo_pdf()}, format="multipart").status_code,
-            status.HTTP_404_NOT_FOUND,
-        )
+        self.url = reverse("articulos:version-corregida", args=[999999])
 
-    def test_estado_no_aprobado_responde_400(self):
-        """Los artículos postulados y rechazados no reciben correcciones."""
-        # Preparar: autenticar al responsable del artículo.
-        self.client.force_authenticate(self.autor)
-        for estado in (Articulo.Estado.POSTULADO, Articulo.Estado.RECHAZADO):
+        self.assertEqual(self.subir().status_code, status.HTTP_404_NOT_FOUND)
+
+    # --------------------------------------------- CP-27b: estado y plazo
+    @patch("articulos.views.subir_pdf_articulo")
+    def test_solo_un_articulo_aprobado_recibe_la_correccion(self, subir):
+        for estado in (
+            Articulo.Estado.POSTULADO, Articulo.Estado.EN_REVISION, Articulo.Estado.RECHAZADO,
+            Articulo.Estado.CON_AVAL_PRESENTACION, Articulo.Estado.NO_SELECCIONADO,
+        ):
             with self.subTest(estado=estado):
-                self.articulo.estado = estado
-                self.articulo.save(update_fields=["estado"])
-                # Ejecutar: intentar la carga mientras el estado no es aprobado.
-                respuesta = self.client.post(
-                    self.url, {"archivo": self.archivo_pdf()}, format="multipart"
+                Articulo.objects.filter(pk=self.articulo.pk).update(estado=estado)
+
+                respuesta = self.subir()
+
+                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertEqual(
+                    respuesta.data["detail"],
+                    f"El artículo está {Articulo.Estado(estado).label.upper()}: solo un "
+                    f"artículo APROBADO puede recibir la versión corregida.",
                 )
-                # Verificar: responder 400 y no crear una versión.
-                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-                self.assertFalse(VersionArticulo.objects.filter(articulo=self.articulo).exists())
-        self.articulo.estado = Articulo.Estado.APROBADO
-        self.articulo.save(update_fields=["estado"])
-
-    def test_plazo_vencido_responde_400(self):
-        """El plazo vencido bloquea la carga antes de hablar con Supabase."""
-        # Preparar: cerrar el plazo de corrección.
-        self.client.force_authenticate(self.autor)
-        self.conferencia.limite_correccion = timezone.now() - timedelta(seconds=1)
-        self.conferencia.save(update_fields=["limite_correccion"])
-        # Ejecutar: intentar adjuntar un PDF con el plazo vencido.
-        respuesta = self.client.post(
-            self.url, {"archivo": self.archivo_pdf()}, format="multipart"
-        )
-        # Verificar: recibir 400.
-        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-
-    @patch("articulos.views.timezone.now")
-    def test_fecha_igual_al_limite_es_valida(self, ahora):
-        """La igualdad con el límite se acepta tal como define el criterio."""
-        # Preparar: fijar la hora actual exactamente en el límite.
-        ahora.return_value = self.conferencia.limite_correccion
-        self.client.force_authenticate(self.autor)
-        # Ejecutar: enviar un PDF válido en el instante límite.
-        with patch("articulos.views.subir_pdf_articulo", return_value=self.ruta):
-            respuesta = self.client.post(
-                self.url, {"archivo": self.archivo_pdf()}, format="multipart"
-            )
-        # Verificar: admitir la carga.
-        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
-
-    def test_archivo_obligatorio_no_vacio_pdf_y_maximo_10mb(self):
-        """Valida presencia, contenido, MIME y tamaño en el servidor."""
-        # Preparar: agrupar archivos ausentes o inválidos.
-        self.client.force_authenticate(self.autor)
-        casos_invalidos = [
-            {},
-            {"archivo": SimpleUploadedFile("vacio.pdf", b"", content_type="application/pdf")},
-            {"archivo": SimpleUploadedFile("falso.pdf", b"texto plano", content_type="application/pdf")},
-            {"archivo": self.archivo_pdf(nombre="archivo.docx")},
-            {"archivo": self.archivo_pdf(mime="application/octet-stream")},
-            {"archivo": self.archivo_pdf(tamano=10 * 1024 * 1024 + 1)},
-        ]
-        # Ejecutar: enviar cada caso inválido.
-        for datos in casos_invalidos:
-            with self.subTest(datos=bool(datos)):
-                respuesta = self.client.post(self.url, datos, format="multipart")
-                # Verificar: todos los archivos inválidos reciben 400.
-                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-        # Verificar: ninguna solicitud creó una versión.
-        self.assertFalse(VersionArticulo.objects.filter(articulo=self.articulo).exists())
+        subir.assert_not_called()  # no se gasta espacio en Supabase
+        self.assertFalse(self.versiones().exists())
 
     @patch("articulos.views.subir_pdf_articulo")
-    def test_acepta_pdf_de_exactamente_10mb(self, subir):
-        """El límite inclusivo de 10 MB también se admite para correcciones."""
-        # Preparar: configurar el almacenamiento simulado y autenticar al autor.
-        subir.return_value = self.ruta
-        self.client.force_authenticate(self.autor)
-        # Ejecutar: enviar un archivo de exactamente 10 MiB.
-        respuesta = self.client.post(
-            self.url,
-            {"archivo": self.archivo_pdf(tamano=10 * 1024 * 1024)},
-            format="multipart",
-        )
-        # Verificar: aceptar y registrar el tamaño real del archivo.
-        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
-        self.assertEqual(VersionArticulo.objects.get(articulo=self.articulo).tamano_bytes, 10 * 1024 * 1024)
+    def test_un_articulo_deshabilitado_no_recibe_la_correccion(self, subir):
+        self.articulo.deshabilitar(self.comite, "No cumple la plantilla oficial.")
 
-    @patch("articulos.views.subir_pdf_articulo", side_effect=RuntimeError("caído"))
-    def test_fallo_de_supabase_no_registra_version(self, subir):
-        """Un fallo de almacenamiento responde 503 sin crear un registro."""
-        # Preparar: simular que Storage está caído.
-        self.client.force_authenticate(self.autor)
-        # Ejecutar: intentar subir el PDF.
-        respuesta = self.client.post(
-            self.url, {"archivo": self.archivo_pdf()}, format="multipart"
+        respuesta = self.subir()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("DESHABILITADO", respuesta.data["detail"])
+        subir.assert_not_called()
+
+    @patch("articulos.views.subir_pdf_articulo")
+    def test_con_el_plazo_vencido_responde_400_con_la_fecha(self, subir):
+        limite = timezone.now() - timedelta(seconds=1)
+        Conferencia.objects.filter(pk=self.conferencia.pk).update(limite_correccion=limite)
+
+        respuesta = self.subir()
+
+        local = timezone.localtime(limite)
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            respuesta.data["detail"],
+            f"El plazo de corrección de Nexo 2027 venció el {local:%d/%m/%Y} a las {local:%H:%M}.",
         )
-        # Verificar: responder 503 y dejar la base de datos sin versión.
-        self.assertEqual(respuesta.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
-        self.assertFalse(VersionArticulo.objects.filter(articulo=self.articulo).exists())
+        subir.assert_not_called()
+
+    @patch("articulos.views.subir_pdf_articulo", return_value=RUTA)
+    def test_el_instante_exacto_del_limite_todavia_se_acepta(self, subir):
+        with patch("articulos.models.timezone.now", return_value=self.conferencia.limite_correccion):
+            respuesta = self.subir()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
+
+    # ------------------------------------------------------ Avales (HU-31)
+    @patch("articulos.views.subir_pdf_articulo")
+    def test_con_un_aval_registrado_ya_no_se_puede_reemplazar(self, subir):
+        self.crear_version(1)
+        self.crear_version(2, VersionArticulo.Tipo.CORRECCION)
+        self.registrar_aval()
+
+        respuesta = self.subir()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("aval de presentación", respuesta.data["detail"])
+        self.assertEqual(self.versiones().count(), 2)
+        subir.assert_not_called()
 
     @patch("articulos.views.eliminar_pdf_articulo")
-    @patch("articulos.views.registrar_version_corregida", side_effect=IntegrityError("fallo db"))
     @patch("articulos.views.subir_pdf_articulo")
-    def test_fallo_de_registro_borra_solo_el_archivo_nuevo(self, subir, registrar, borrar):
-        """Una colisión de registro activa la compensación del objeto recién cargado."""
-        # Preparar: simular carga exitosa y fallo de persistencia.
-        subir.return_value = self.ruta
-        self.client.force_authenticate(self.autor)
-        # Ejecutar: solicitar la creación de la versión corregida.
-        respuesta = self.client.post(
-            self.url, {"archivo": self.archivo_pdf()}, format="multipart"
-        )
-        # Verificar: informar el conflicto, borrar la ruta nueva y no guardar filas.
+    def test_si_un_jurado_avala_mientras_sube_se_rechaza_y_se_borra_el_pdf(self, subir, borrar):
+        # Mientras el PDF sube a Supabase, un jurado registra su aval: la
+        # revisión que se repite dentro del bloqueo lo detecta.
+        def subir_y_avalar(*args):
+            self.registrar_aval()
+            return RUTA
+        subir.side_effect = subir_y_avalar
+
+        respuesta = self.subir()
+
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
-        borrar.assert_called_once_with(self.ruta)
-        self.assertFalse(VersionArticulo.objects.filter(articulo=self.articulo).exists())
+        self.assertIn("aval de presentación", respuesta.data["detail"])
+        borrar.assert_called_once_with(RUTA)
+        self.assertFalse(self.versiones().exists())
+
+    # ------------------------------------------------------- Archivo (PDF)
+    @patch("articulos.views.subir_pdf_articulo")
+    def test_rechaza_archivos_ausentes_vacios_o_que_no_son_pdf(self, subir):
+        casos = {
+            "sin archivo": {},
+            "vacío": {"archivo": SimpleUploadedFile("vacio.pdf", b"", content_type="application/pdf")},
+            "sin firma %PDF": {"archivo": SimpleUploadedFile("falso.pdf", b"texto", content_type="application/pdf")},
+            "extensión .docx": {"archivo": archivo_pdf(nombre="corregido.docx")},
+            "otro MIME": {"archivo": archivo_pdf(mime="application/octet-stream")},
+            "más de 10 MB": {"archivo": archivo_pdf(tamano=DIEZ_MB + 1)},
+        }
+        for caso, datos in casos.items():
+            with self.subTest(caso=caso):
+                respuesta = self.subir(datos=datos)
+
+                self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+                self.assertIn("archivo", respuesta.data)
+        subir.assert_not_called()
+        self.assertFalse(self.versiones().exists())
+
+    # ------------------------------------------------------------- Supabase
+    @patch("articulos.views.subir_pdf_articulo", side_effect=RuntimeError("Supabase caído"))
+    def test_si_supabase_falla_responde_503_sin_registrar(self, subir):
+        # assertLogs: el error técnico queda en el log del servidor, no en la respuesta.
+        with self.assertLogs("articulos.views", level="ERROR"):
+            respuesta = self.subir()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_503_SERVICE_UNAVAILABLE)
+        self.assertFalse(self.versiones().exists())
+
+    @patch("articulos.views.eliminar_pdf_articulo")
+    @patch("articulos.views.registrar_version_corregida", side_effect=IntegrityError("duplicado"))
+    @patch("articulos.views.subir_pdf_articulo", return_value=RUTA)
+    def test_si_otra_carga_gana_el_numero_se_borra_el_pdf_nuevo(self, subir, registrar, borrar):
+        respuesta = self.subir()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("al mismo tiempo", respuesta.data["detail"])
+        borrar.assert_called_once_with(RUTA)
+        self.assertFalse(self.versiones().exists())
