@@ -8,12 +8,14 @@ La ficha dice qué botones puede mostrar el front-end para QUIEN consulta:
     (HU-15) y subir versiones del PDF (HU-23);
   - puede_subir_correccion / motivo_sin_correccion: subir la versión
     corregida (HU-30);
+  - puede_subir_version_final / motivo_sin_version_final: subir la versión
+    final y el copyright (HU-32);
   - puede_deshabilitar: retirar el artículo (HU-21);
 y además habilitado, motivo_deshabilitacion y fecha_deshabilitacion.
 
 Las pruebas clave son las de consistencia: si la ficha dice que no se puede,
-el PATCH (HU-20) o el POST de la corrección (HU-30) responden 400 con el
-MISMO motivo.
+el PATCH (HU-20), el POST de la corrección (HU-30) o el de la versión final
+(HU-32) responden 400 con el MISMO motivo.
 """
 
 from datetime import timedelta
@@ -32,11 +34,17 @@ from usuarios.models import Rol
 from .models import Articulo
 from .test_detalle_articulo import crear_conferencia, crear_usuario
 from .test_version_corregida import archivo_pdf
+from .test_version_final import dos_pdf
 
 SOLO_EL_AUTOR = "Solo el autor responsable puede modificar el artículo."
 SOLO_EL_AUTOR_CORRIGE = "Solo el autor responsable puede subir la versión corregida."
 SOLO_APROBADO = (
     "El artículo está POSTULADO: solo un artículo APROBADO puede recibir la versión corregida."
+)
+SOLO_EL_AUTOR_ENTREGA = "Solo el autor responsable puede subir la versión final."
+SOLO_CON_AVAL = (
+    "El artículo está POSTULADO: solo un artículo CON AVAL PARA PRESENTACIÓN puede recibir "
+    "la versión final."
 )
 
 
@@ -83,6 +91,7 @@ class AccionesDeLaFichaTests(APITestCase):
             {
                 "puede_editar": True, "motivo_no_editable": None,
                 "puede_subir_correccion": False, "motivo_sin_correccion": SOLO_APROBADO,
+                "puede_subir_version_final": False, "motivo_sin_version_final": SOLO_CON_AVAL,
                 "puede_deshabilitar": False,
             },
         )
@@ -117,6 +126,7 @@ class AccionesDeLaFichaTests(APITestCase):
             {
                 "puede_editar": False, "motivo_no_editable": SOLO_EL_AUTOR,
                 "puede_subir_correccion": False, "motivo_sin_correccion": SOLO_EL_AUTOR_CORRIGE,
+                "puede_subir_version_final": False, "motivo_sin_version_final": SOLO_EL_AUTOR_ENTREGA,
                 "puede_deshabilitar": True,
             },
         )
@@ -201,6 +211,46 @@ class AccionesDeLaFichaTests(APITestCase):
         )
 
         self.assertIn("plazo de corrección", motivo)
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(respuesta.data["detail"], motivo)
+        subir.assert_not_called()
+
+    # ------------------------------- Versión final y copyright (HU-32)
+    def avalar_presentacion(self):
+        Articulo.objects.filter(pk=self.articulo.pk).update(
+            estado=Articulo.Estado.CON_AVAL_PRESENTACION
+        )
+
+    def test_con_aval_de_presentacion_el_autor_puede_subir_la_version_final(self):
+        self.avalar_presentacion()
+
+        acciones = self.ficha(self.autor)["acciones"]
+
+        self.assertEqual(
+            (acciones["puede_subir_version_final"], acciones["motivo_sin_version_final"]),
+            (True, None),
+        )
+        # En esta fase la corrección ya no aplica.
+        self.assertFalse(acciones["puede_subir_correccion"])
+
+    @patch("articulos.views.subir_pdf_articulo")
+    def test_si_la_ficha_dice_que_no_entrega_el_post_responde_lo_mismo(self, subir):
+        self.avalar_presentacion()
+        ahora = timezone.now()
+        Conferencia.objects.filter(pk=self.conferencia.pk).update(
+            limite_postulacion=ahora - timedelta(minutes=4),
+            limite_revision=ahora - timedelta(minutes=3),
+            limite_correccion=ahora - timedelta(minutes=2),
+            limite_version_final=ahora - timedelta(minutes=1),
+        )
+        motivo = self.ficha(self.autor)["acciones"]["motivo_sin_version_final"]
+
+        respuesta = self.client.post(
+            reverse("articulos:version-final", args=[self.articulo.pk]),
+            dos_pdf(), format="multipart",
+        )
+
+        self.assertIn("plazo de versión final", motivo)
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(respuesta.data["detail"], motivo)
         subir.assert_not_called()
