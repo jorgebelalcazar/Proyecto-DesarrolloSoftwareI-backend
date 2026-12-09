@@ -28,10 +28,13 @@ from .asignacion import (
     datos_asignacion_manual,
 )
 from .evaluacion import registrar_evaluacion
+from .aval import registrar_aval, revision_del_jurado
+from .evaluacion import registrar_evaluacion
 from .filters import RevisionFilter
-from .models import Revision
+from .models import Aval, Revision
 from .serializers import (
     AsignacionManualSerializer,
+    RegistrarAvalSerializer,
     RegistrarEvaluacionSerializer,
     RevisionBandejaSerializer,
     RevisionDetalleSerializer,
@@ -291,3 +294,51 @@ class RegistrarEvaluacionView(APIView):
         # Paso 2: reglas de la revisión, del plazo y de la rúbrica (400 o 404).
         resultado = registrar_evaluacion(pk, request.user, serializer.validated_data)
         return Response(resultado, status=status.HTTP_200_OK)
+
+
+# ===========================================================================
+# HU-31: AVAL DE PRESENTACIÓN
+# ===========================================================================
+class AvalPresentacionView(APIView):
+    """
+    POST /api/articulos/{id}/aval-presentacion/   (HU-31.1a y HU-31.1b)
+
+    Uno de los 3 jurados que evaluaron el artículo revisa la versión
+    corregida (HU-30) y registra su aval para la presentación.
+
+    Entrada (JSON):
+      {"decision": "OTORGADO" | "DENEGADO", "comentarios": "..."}
+
+    Con 2 de 3 avales otorgados, el artículo pasa a CON_AVAL_PRESENTACION;
+    con 2 de 3 denegados, a NO_SELECCIONADO (HU-34). Las reglas están en
+    revisiones/aval.py.
+
+    Quién puede usarlo: los jurados del artículo, con el rol activo COMITE.
+
+    Respuestas:
+      - 201 Created:      el aval, el estado del artículo y el conteo:
+          {"aval": {...}, "articulo": {"id", "estado", "estado_nombre"},
+           "conteo": {"otorgados", "denegados", "registrados", "jurados", "mayoria_requerida"}}
+      - 400 Bad Request:  decisión inválida o comentarios vacíos (error en el
+                          campo); o el artículo no está APROBADO, la fase ya
+                          terminó, falta la versión corregida o el jurado ya
+                          registró su aval ("detail").
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE, o no es jurado de este artículo.
+      - 404 Not Found:    no existe un artículo con ese id.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def post(self, request, pk):
+        # Paso 1: 404 o 403 antes de mirar los datos.
+        revision_del_jurado(pk, request.user)
+
+        # Paso 2: forma de los datos (400 por campo).
+        serializer = RegistrarAvalSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+
+        # Paso 3: estado, PDF, aval único y mayoría (400), bajo bloqueo.
+        resultado = registrar_aval(pk, request.user, Aval.Tipo.PRESENTACION, serializer.validated_data)
+        return Response(resultado, status=status.HTTP_201_CREATED)

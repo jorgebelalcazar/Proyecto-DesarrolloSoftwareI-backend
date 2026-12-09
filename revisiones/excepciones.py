@@ -61,3 +61,17 @@ class EvaluacionInvalida(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "Los datos de la evaluación no son válidos."
     default_code = "evaluacion_invalida"
+
+class AvalNoDisponible(APIException):
+    """
+    El artículo no admite el aval en este momento. Responde 400 (HU-31 y HU-33).
+
+    Casos: el artículo no está en el estado de la fase (por ejemplo, un
+    artículo RECHAZADO no recibe aval de presentación), la fase ya terminó
+    porque 2 jurados decidieron, falta el PDF que se debe revisar, o el
+    jurado ya registró su aval de esa fase.
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "El artículo no admite avales en este momento."
+    default_code = "aval_no_disponible"
