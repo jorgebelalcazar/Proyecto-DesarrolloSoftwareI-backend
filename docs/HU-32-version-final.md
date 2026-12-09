@@ -19,8 +19,9 @@ bucket privado configurado por `SUPABASE_STORAGE_BUCKET`, en carpetas separadas:
 `articulos/{id}/final/` y `articulos/{id}/copyright/`. La API registra ambas
 rutas en la versión `FINAL`, sin devolver las rutas internas del bucket.
 
-El artículo debe estar en estado `CON AVAL PARA PRESENTACIÓN` y no debe tener
-una versión final registrada previamente.
+El artículo debe estar en el estado interno `CON_AVAL_PRESENTACION` (etiqueta:
+“Con aval para presentación”) y no debe tener una versión final registrada
+previamente.
 
 ## Ejemplo
 
