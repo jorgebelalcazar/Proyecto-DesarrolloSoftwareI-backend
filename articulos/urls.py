@@ -4,7 +4,7 @@ Rutas del dominio de artículos. Se montan bajo /api/articulos/ en config/urls.p
 
 from django.urls import path
 
-from revisiones.views import AvalPresentacionView, JuradosArticuloView
+from revisiones.views import AvalPresentacionView, AvalPublicacionView, JuradosArticuloView
 
 from .views import (
     ArticuloDetalleView,
@@ -54,7 +54,10 @@ urlpatterns = [
     # La vista está en la app revisiones, que tiene las reglas de asignación.
     path("<int:pk>/evaluadores/", JuradosArticuloView.as_view(), name="evaluadores"),
 
-    # POST /api/articulos/{id}/aval-presentacion/   (HU-31) Aval de presentación.
-    # La vista está en la app revisiones: solo los 3 jurados del artículo avalan.
+    # GET y POST /api/articulos/{id}/aval-presentacion/   (HU-31) Aval de presentación.
+    # GET y POST /api/articulos/{id}/aval-publicacion/    (HU-33) Aval de publicación.
+    # Las vistas están en la app revisiones: solo los 3 jurados del artículo
+    # revisan los documentos y avalan.
     path("<int:pk>/aval-presentacion/", AvalPresentacionView.as_view(), name="aval-presentacion"),
+    path("<int:pk>/aval-publicacion/", AvalPublicacionView.as_view(), name="aval-publicacion"),
 ]
