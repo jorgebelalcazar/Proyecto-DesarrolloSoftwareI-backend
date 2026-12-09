@@ -14,6 +14,7 @@ from .views import (
     MisArticulosView,
     VersionCorregidaView,
     VersionesArticuloView,
+    VersionFinalView,
 )
 
 app_name = "articulos"
@@ -42,6 +43,9 @@ urlpatterns = [
         VersionCorregidaView.as_view(),
         name="version-corregida",
     ),
+
+    # POST /api/articulos/{id}/version-final/ (HU-32).
+    path("<int:pk>/version-final/", VersionFinalView.as_view(), name="version-final"),
 
     # PATCH /api/articulos/{id}/deshabilitar/   (HU-21) Retiro por el comité.
     path("<int:pk>/deshabilitar/", DeshabilitarArticuloView.as_view(), name="deshabilitar"),
