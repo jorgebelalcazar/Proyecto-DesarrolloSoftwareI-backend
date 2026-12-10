@@ -111,7 +111,7 @@ class DetalleArticuloTests(APITestCase):
             set(respuesta.data),
             {
                 "id", "titulo", "linea_tematica", "estado", "estado_nombre",
-                "conferencia", "fecha_postulacion", "autor_responsable",
+                "motivo_no_seleccionado", "conferencia", "fecha_postulacion", "autor_responsable",
                 "resumen", "palabras_clave", "coautores", "pdf", "retroalimentacion",
                 "habilitado", "motivo_deshabilitacion", "fecha_deshabilitacion", "acciones",
             },
@@ -130,7 +130,6 @@ class DetalleArticuloTests(APITestCase):
             [(c["orden"], c["nombre_completo"]) for c in respuesta.data["coautores"]],
             [(1, "Laura Gómez"), (2, "Diego Ruiz")],
         )
-
     # --------------------------------------------- PDF firmado (criterio 2)
     def test_sin_pdf_responde_null_sin_llamar_a_supabase(self, firmar):
         respuesta = self.client.get(self.url)
