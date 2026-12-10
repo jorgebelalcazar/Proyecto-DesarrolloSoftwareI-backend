@@ -178,17 +178,18 @@ class CoautoresArticuloView(generics.GenericAPIView):
 
     Respuestas:
       - 200 OK:           {"articulo": id, "coautores": [...]} en orden de firma.
-      - 400 Bad Request:  un coautor con datos inválidos o un correo repetido
-                          (error en la fila), o el artículo ya no se puede
-                          modificar: deshabilitado o plazo vencido ("detail").
+      - 400 Bad Request:  un coautor con datos inválidos, un correo repetido o
+                          el del autor responsable (error en la fila), o el
+                          artículo ya no se puede modificar: deshabilitado
+                          o plazo vencido ("detail").
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no es AUTOR, o el artículo es de otro autor.
       - 404 Not Found:    no existe un artículo con ese id.
     """
 
-    # select_related trae la conferencia en la misma consulta: se usa para
-    # revisar el plazo de postulación.
-    queryset = Articulo.objects.select_related("conferencia")
+    # select_related trae la conferencia y el autor en la misma consulta: se
+    # usan para revisar el plazo de postulación y que el autor no sea coautor.
+    queryset = Articulo.objects.select_related("conferencia", "autor_responsable")
 
     # Dos permisos, en orden: rol activo AUTOR (antes de buscar el artículo)
     # y, con el artículo ya encontrado, que sea su autor responsable.
@@ -216,8 +217,11 @@ class CoautoresArticuloView(generics.GenericAPIView):
         if motivo:
             raise ArticuloNoEditable(motivo)
 
-        # Paso 3: validar la lista recibida (400 con el error en cada fila).
-        serializer = CoautoresArticuloSerializer(data=request.data)
+        # Paso 3: validar la lista recibida (400 con el error en cada fila). El
+        # correo del autor responsable no puede ir en la lista.
+        serializer = CoautoresArticuloSerializer(
+            data=request.data, context={"correo_autor": articulo.autor_responsable.correo}
+        )
         serializer.is_valid(raise_exception=True)
 
         # Paso 4: reemplazar la lista en una transacción.
