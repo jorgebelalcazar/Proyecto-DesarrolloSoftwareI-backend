@@ -8,8 +8,10 @@ Endpoints:
 Cubren el caso de prueba CP-11 de la subtarea de QA HU-15.5:
   - postulación con 3 coautores sin cuenta en el sistema -> 201;
   - dos correos idénticos en la lista -> 400 y no se guarda nada.
-Y además: orden de firma, formato de correo, solo el autor responsable,
-artículo deshabilitado o fuera de plazo, y reglas en la base de datos.
+Y además: orden de firma, formato de correo, el autor responsable no va
+como coautor (al postular, en el PUT ni al editar), solo el autor
+responsable, artículo deshabilitado o fuera de plazo, y reglas en la base
+de datos.
 """
 
 from datetime import timedelta
@@ -146,6 +148,19 @@ class CoautoresArticuloTests(APITestCase):
         self.assertFalse(Articulo.objects.exists())
         self.assertFalse(AutorArticulo.objects.exists())
 
+    def test_el_autor_responsable_no_va_como_coautor_al_postular(self):
+        """Sin importar mayúsculas; el error queda en su fila y no se guarda nada."""
+        respuesta = self.postular([coautor(1), coautor(2, "AUTOR@Ejemplo.com")])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(respuesta.data["coautores"][0], {})
+        self.assertEqual(
+            respuesta.data["coautores"][1]["correo"],
+            ["Este es el correo del autor responsable, que ya firma el artículo: "
+             "no lo agregue como coautor."],
+        )
+        self.assertFalse(Articulo.objects.exists())
+
     def test_correo_invalido_o_campos_en_blanco_devuelven_400_en_la_fila(self):
         casos = {
             "correo": coautor(1, "no-es-un-correo"),
@@ -158,7 +173,6 @@ class CoautoresArticuloTests(APITestCase):
 
                 self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
                 self.assertIn(campo, respuesta.data["coautores"][1])
-
     # --------------------------------------------- Reemplazar la lista (PUT)
     def test_autor_agrega_edita_quita_y_reordena_en_una_sola_peticion(self):
         articulo = self.crear_articulo(coautor(1), coautor(2), coautor(3))
@@ -203,6 +217,35 @@ class CoautoresArticuloTests(APITestCase):
 
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(self.correos(articulo), ["investigador1@externo.org"])
+
+    def test_el_autor_responsable_no_va_como_coautor_en_el_put(self):
+        articulo = self.crear_articulo(coautor(1))
+
+        respuesta = self.reemplazar(articulo, [coautor(2), coautor(3, "autor@ejemplo.com")])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("autor responsable", str(respuesta.data["coautores"][1]["correo"]))
+        self.assertEqual(self.correos(articulo), ["investigador1@externo.org"])
+
+    def test_el_autor_responsable_no_va_como_coautor_al_editar(self):
+        articulo = self.crear_articulo()
+
+        respuesta = self.client.patch(
+            reverse("articulos:detalle", args=[articulo.pk]),
+            {"coautores": [coautor(1, "autor@ejemplo.com")]}, format="json",
+        )
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("autor responsable", str(respuesta.data["coautores"][0]["correo"]))
+        self.assertFalse(articulo.coautores.exists())
+
+    def test_otro_usuario_con_cuenta_si_puede_ser_coautor(self):
+        """La regla es solo para el autor responsable: otro usuario registrado sí firma."""
+        crear_usuario("colega@ejemplo.com", Rol.Nombre.AUTOR)
+
+        respuesta = self.postular([coautor(1, "colega@ejemplo.com")])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_201_CREATED)
 
     def test_consultar_los_coautores_en_orden(self):
         articulo = self.crear_articulo(coautor(1), coautor(2))
