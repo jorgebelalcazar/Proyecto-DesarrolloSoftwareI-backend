@@ -280,9 +280,13 @@ class Articulo(models.Model):
         """
         Cambia el estado del artículo y deja la fila en el historial.
 
-        La usan la asignación de jurados (HU-25 y HU-26: POSTULADO -> EN_REVISION)
-        y el veredicto (HU-29: EN_REVISION -> APROBADO o RECHAZADO). Así, todo
-        cambio de estado queda trazado de la misma forma.
+        La usan la asignación de jurados (HU-25 y HU-26: POSTULADO -> EN_REVISION),
+        el veredicto (HU-29: EN_REVISION -> APROBADO o RECHAZADO), los avales
+        (HU-31 y HU-33) y el cierre por plazo vencido (HU-34). Así, todo cambio
+        de estado queda trazado de la misma forma.
+
+        "usuario" es quien hizo el cambio, o None si lo hizo el sistema por
+        su cuenta (el comando cerrar_plazos de la HU-34).
 
         Debe llamarse dentro de una transacción y con la fila del artículo
         bloqueada (select_for_update): el cambio y su fila en el historial se
@@ -299,6 +303,7 @@ class Articulo(models.Model):
             estado_nuevo=nuevo_estado,
             observacion=observacion,
         )
+
 # ---------------------------------------------------------------------------
 # HISTORIAL DE ESTADOS DEL ARTÍCULO
 # ---------------------------------------------------------------------------
@@ -310,6 +315,9 @@ class HistorialEstado(models.Model):
     al deshabilitarlo en la HU-21), se guarda una fila con el estado anterior,
     el nuevo, quién hizo el cambio, cuándo y por qué. Es la trazabilidad que
     pide el enunciado: nunca se edita ni se borra.
+
+    "usuario" queda vacío (NULL) cuando el cambio lo hizo el sistema solo,
+    sin que nadie lo pidiera: el cierre automático por plazo vencido (HU-34).
     """
 
     articulo = models.ForeignKey(
@@ -321,6 +329,8 @@ class HistorialEstado(models.Model):
     usuario = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="cambios_estado_articulo",
         verbose_name="usuario",
     )
@@ -344,7 +354,6 @@ class HistorialEstado(models.Model):
     def __str__(self):
         origen = self.estado_anterior or "INICIO"
         return f"Artículo #{self.articulo_id}: {origen} -> {self.estado_nuevo}"
-
 
 # ---------------------------------------------------------------------------
 # COAUTORES O FIRMANTES DEL ARTÍCULO (HU-15)

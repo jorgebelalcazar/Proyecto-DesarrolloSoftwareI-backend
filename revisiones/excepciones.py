@@ -75,3 +75,15 @@ class AvalNoDisponible(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "El artículo no admite avales en este momento."
     default_code = "aval_no_disponible"
+
+class EvaluacionNoSeleccionadoNoDisponible(APIException):
+    """
+    La evaluación de artículos no seleccionados no se puede ejecutar. Responde 400 (HU-34).
+
+    Casos: no hay una edición vigente de la conferencia o el identificador del
+    artículo enviado no tiene un formato válido.
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "No se puede ejecutar la evaluación de artículos no seleccionados."
+    default_code = "evaluacion_no_seleccionado_no_disponible"

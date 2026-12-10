@@ -2,8 +2,8 @@
 Vistas (endpoints) del proceso de revisión y arbitraje.
 
 Cada vista solo recibe la petición, revisa permisos y responde. Las reglas
-de negocio están en asignacion.py, evaluacion.py y reglas.py, para poder
-probarlas y reutilizarlas sin pasar por HTTP.
+de negocio están en asignacion.py, evaluacion.py, aval.py, no_seleccionado.py
+y reglas.py, para poder probarlas y reutilizarlas sin pasar por HTTP.
 """
 
 import logging
@@ -42,6 +42,7 @@ from .aval import (
 from .evaluacion import registrar_evaluacion
 from .filters import RevisionFilter
 from .models import Aval, Revision
+from .no_seleccionado import cerrar_plazos_vencidos
 from .serializers import (
     AsignacionManualSerializer,
     RegistrarAvalSerializer,
@@ -448,3 +449,39 @@ class AvalPublicacionView(AvalView):
     """
 
     tipo = Aval.Tipo.PUBLICACION
+
+# ===========================================================================
+# HU-34: CIERRE DE ARTÍCULOS NO SELECCIONADOS
+# ===========================================================================
+class EvaluarNoSeleccionadosView(APIView):
+    """
+    POST /api/revisiones/evaluar-no-seleccionados/   (HU-34)
+
+    Pasa a NO_SELECCIONADO, en TODAS las ediciones, los artículos cuyo plazo
+    ya venció sin la entrega que les tocaba:
+      - APROBADO sin versión corregida después de limite_correccion;
+      - CON_AVAL_PRESENTACION sin versión final después de limite_version_final.
+    Es lo mismo que hace el comando "python manage.py cerrar_plazos", que corre
+    solo en el servidor; este endpoint permite que el Comité lo ejecute en el
+    momento. Queda en el historial con el motivo y con el usuario que lo pidió.
+
+    El cierre por 2 de 3 avales denegados no se hace aquí: ocurre en el
+    instante en que se registra el segundo aval denegado (revisiones/aval.py).
+
+    No recibe datos. Se puede ejecutar las veces que sea: un artículo ya
+    cerrado no se vuelve a cerrar.
+
+    Requiere rol activo COMITE.
+
+    Respuestas:
+      - 200 OK: {"candidatos": 3,
+                 "no_seleccionados": [{"id", "titulo", "estado_anterior", "motivo"}]}
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def post(self, request):
+        return Response(cerrar_plazos_vencidos(usuario=request.user), status=status.HTTP_200_OK)
