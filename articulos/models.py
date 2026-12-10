@@ -8,8 +8,9 @@ postulación de artículos:
   - autor_articulo:   coautores o firmantes del artículo (HU-15).
   - version_articulo: archivos PDF del artículo (HU-16).
 
-Más adelante se agrega, con su migración y en su historia de usuario:
-  - ruta_copyright de la versión final.
+La versión FINAL (HU-32) guarda, además del PDF de publicación, el formato
+de cesión de derechos de autor (ruta_copyright, nombre_copyright y
+tamano_copyright_bytes).
 """
 
 from django.conf import settings
@@ -18,20 +19,24 @@ from django.db.models import Q
 from django.utils import timezone
 
 
-def mensaje_plazo_vencido(conferencia):
+def mensaje_plazo_vencido(conferencia, etapa="postulación", limite=None):
     """
-    Mensaje para cuando ya pasó el límite de postulación de una edición.
+    Mensaje para cuando ya pasó uno de los límites de una edición.
 
-    Lo usan la postulación (HU-14) y la edición de coautores (HU-15), y lo
-    usará la edición del artículo (HU-20). La fecha se muestra en hora de
-    Colombia: "El plazo de postulación de Nexo 2027 venció el 15/03/2027 a las 23:59."
+    Por defecto habla del límite de postulación: lo usan la postulación
+    (HU-14), los coautores (HU-15) y la edición del artículo (HU-20). La
+    versión corregida (HU-30) lo usa con su propio límite:
+
+        mensaje_plazo_vencido(conferencia, "corrección", conferencia.limite_correccion)
+
+    La fecha se muestra en hora de Colombia:
+        "El plazo de corrección de Nexo 2027 venció el 15/05/2027 a las 23:59."
     """
-    limite = timezone.localtime(conferencia.limite_postulacion)
+    limite = timezone.localtime(limite or conferencia.limite_postulacion)
     return (
-        f"El plazo de postulación de {conferencia.nombre} venció el "
+        f"El plazo de {etapa} de {conferencia.nombre} venció el "
         f"{limite:%d/%m/%Y} a las {limite:%H:%M}."
     )
-
 
 class ArticuloYaDeshabilitado(Exception):
     """El artículo ya estaba deshabilitado: la deshabilitación no se repite (HU-21)."""
@@ -50,10 +55,26 @@ class Articulo(models.Model):
     """
 
     class Estado(models.TextChoices):
+        """
+        Ciclo de vida del artículo:
+
+            POSTULADO -> EN_REVISION -> APROBADO -> CON_AVAL_PRESENTACION -> CON_AVAL_PUBLICACION
+                                     -> RECHAZADO
+            APROBADO o CON_AVAL_PRESENTACION -> NO_SELECCIONADO (2 de 3 jurados niegan el
+                                                aval, o vence el plazo sin entrega: HU-34)
+            Cualquier estado -> DESHABILITADO (retiro por el Comité, HU-21)
+
+        Los códigos van en mayúsculas y sin espacios ni tildes, como los demás:
+        son los que viajan en la API y se guardan en la base de datos.
+        """
+
         POSTULADO = "POSTULADO", "Postulado"
         EN_REVISION = "EN_REVISION", "En revisión"
         APROBADO = "APROBADO", "Aprobado"
+        CON_AVAL_PRESENTACION = "CON_AVAL_PRESENTACION", "Con aval para presentación"
+        CON_AVAL_PUBLICACION = "CON_AVAL_PUBLICACION", "Con aval para publicación"
         RECHAZADO = "RECHAZADO", "Rechazado"
+        NO_SELECCIONADO = "NO_SELECCIONADO", "No seleccionado"
         DESHABILITADO = "DESHABILITADO", "Deshabilitado"
 
     # --- Relaciones ---------------------------------------------------------
@@ -146,6 +167,75 @@ class Articulo(models.Model):
             return mensaje_plazo_vencido(self.conferencia)
         return None
 
+    def motivo_sin_correccion(self):
+        """
+        Indica por qué el autor no puede subir la versión corregida, o None si sí puede (HU-30).
+
+        La versión corregida se recibe mientras:
+          1. el artículo esté APROBADO (criterio 1): no POSTULADO, EN_REVISION,
+             RECHAZADO, DESHABILITADO ni en una fase posterior;
+          2. no haya pasado el límite de corrección de SU edición (el instante
+             exacto del límite todavía cuenta);
+          3. ningún jurado haya registrado aún su aval de presentación (HU-31):
+             los 3 jurados deben avalar el MISMO archivo. Antes del primer aval
+             el autor puede subir otra corrección y la más reciente es la que
+             se revisa.
+
+        La usan la carga (POST /version-corregida/) y las acciones de la ficha
+        (HU-19): el botón del front-end y la respuesta del back siempre coinciden.
+        """
+        if self.estado != self.Estado.APROBADO:
+            return (
+                f"El artículo está {self.get_estado_display().upper()}: solo un artículo "
+                f"APROBADO puede recibir la versión corregida."
+            )
+        conferencia = self.conferencia
+        if timezone.now() > conferencia.limite_correccion:
+            return mensaje_plazo_vencido(conferencia, "corrección", conferencia.limite_correccion)
+        # "revisiones" y "avales" son las relaciones inversas de la app
+        # revisiones: así no hace falta importarla aquí.
+        if self.revisiones.filter(avales__isnull=False).exists():
+            return (
+                "Los jurados ya empezaron a dar su aval de presentación sobre la "
+                "versión corregida: ya no se puede reemplazar."
+            )
+        return None
+
+    def motivo_sin_version_final(self):
+        """
+        Indica por qué el autor no puede subir la versión final, o None si sí puede (HU-32).
+
+        La versión final (PDF de publicación + copyright) se recibe mientras:
+          1. el artículo esté CON_AVAL_PRESENTACION (criterio 1);
+          2. no haya pasado el límite de versión final de SU edición (el
+             instante exacto del límite todavía cuenta). Al vencer, la HU-34
+             deja el artículo NO_SELECCIONADO;
+          3. ningún jurado haya registrado aún su aval de PUBLICACIÓN (HU-33):
+             los 3 jurados deben avalar los MISMOS documentos. Antes del primer
+             aval el autor puede volver a subirlos y la versión más reciente
+             es la que se revisa (igual que la versión corregida, HU-30).
+
+        La usan la carga (POST /version-final/) y las acciones de la ficha (HU-19).
+        """
+        if self.estado != self.Estado.CON_AVAL_PRESENTACION:
+            return (
+                f"El artículo está {self.get_estado_display().upper()}: solo un artículo "
+                f"CON AVAL PARA PRESENTACIÓN puede recibir la versión final."
+            )
+        conferencia = self.conferencia
+        if timezone.now() > conferencia.limite_version_final:
+            return mensaje_plazo_vencido(
+                conferencia, "versión final", conferencia.limite_version_final
+            )
+        # En esta fase ya hay avales de PRESENTACIÓN (HU-31): solo cuentan los de
+        # PUBLICACIÓN. Se usa el código del tipo para no importar la app revisiones.
+        if self.revisiones.filter(avales__tipo="PUBLICACION").exists():
+            return (
+                "Los jurados ya empezaron a dar su aval de publicación sobre la "
+                "versión final: ya no se puede reemplazar."
+            )
+        return None
+
     def deshabilitar(self, usuario, motivo):
         """
         Retira el artículo de la conferencia de forma permanente (HU-21).
@@ -190,9 +280,13 @@ class Articulo(models.Model):
         """
         Cambia el estado del artículo y deja la fila en el historial.
 
-        La usan la asignación de jurados (HU-25 y HU-26: POSTULADO -> EN_REVISION)
-        y el veredicto (HU-29: EN_REVISION -> APROBADO o RECHAZADO). Así, todo
-        cambio de estado queda trazado de la misma forma.
+        La usan la asignación de jurados (HU-25 y HU-26: POSTULADO -> EN_REVISION),
+        el veredicto (HU-29: EN_REVISION -> APROBADO o RECHAZADO), los avales
+        (HU-31 y HU-33) y el cierre por plazo vencido (HU-34). Así, todo cambio
+        de estado queda trazado de la misma forma.
+
+        "usuario" es quien hizo el cambio, o None si lo hizo el sistema por
+        su cuenta (el comando cerrar_plazos de la HU-34).
 
         Debe llamarse dentro de una transacción y con la fila del artículo
         bloqueada (select_for_update): el cambio y su fila en el historial se
@@ -221,6 +315,9 @@ class HistorialEstado(models.Model):
     al deshabilitarlo en la HU-21), se guarda una fila con el estado anterior,
     el nuevo, quién hizo el cambio, cuándo y por qué. Es la trazabilidad que
     pide el enunciado: nunca se edita ni se borra.
+
+    "usuario" queda vacío (NULL) cuando el cambio lo hizo el sistema solo,
+    sin que nadie lo pidiera: el cierre automático por plazo vencido (HU-34).
     """
 
     articulo = models.ForeignKey(
@@ -232,6 +329,8 @@ class HistorialEstado(models.Model):
     usuario = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.PROTECT,
+        null=True,
+        blank=True,
         related_name="cambios_estado_articulo",
         verbose_name="usuario",
     )
@@ -255,7 +354,6 @@ class HistorialEstado(models.Model):
     def __str__(self):
         origen = self.estado_anterior or "INICIO"
         return f"Artículo #{self.articulo_id}: {origen} -> {self.estado_nuevo}"
-
 
 # ---------------------------------------------------------------------------
 # COAUTORES O FIRMANTES DEL ARTÍCULO (HU-15)
@@ -310,7 +408,7 @@ class AutorArticulo(models.Model):
 
 
 # ---------------------------------------------------------------------------
-# VERSIONES DEL ARCHIVO PDF DEL ARTÍCULO (HU-16 y HU-23)
+# VERSIONES DEL ARCHIVO PDF DEL ARTÍCULO (HU-16, HU-23 y HU-32)
 # ---------------------------------------------------------------------------
 class VersionArticulo(models.Model):
     """
@@ -320,7 +418,8 @@ class VersionArticulo(models.Model):
       - INICIAL:    el manuscrito de la postulación (HU-16) y cada reemplazo que
                     el autor sube antes del cierre (HU-23): versión 1, 2, 3...
       - CORRECCION: la versión corregida después de la revisión.
-      - FINAL:      la versión final para la publicación.
+      - FINAL:      la versión final para la publicación (HU-32), junto con el
+                    formato de cesión de derechos de autor (copyright).
 
     El PDF NO se guarda en la base de datos: está en un bucket PRIVADO de
     Supabase Storage. Aquí solo se guarda su ruta dentro del bucket
@@ -357,6 +456,18 @@ class VersionArticulo(models.Model):
     # Es NULL en las versiones subidas antes de la HU-23.
     tamano_bytes = models.PositiveIntegerField("tamaño en bytes", null=True, blank=True)
 
+    # --- Formato de cesión de derechos de autor (HU-32) -----------------------
+    # Solo la versión FINAL lo tiene: es el segundo PDF que exige la
+    # publicación. Va en su propia carpeta del bucket
+    # ("articulos/7/copyright/<uuid>.pdf"); en las demás versiones queda vacío.
+    ruta_copyright = models.CharField("ruta del copyright", max_length=500, blank=True, default="")
+    nombre_copyright = models.CharField(
+        "nombre del archivo de copyright", max_length=255, blank=True, default=""
+    )
+    tamano_copyright_bytes = models.PositiveIntegerField(
+        "tamaño del copyright en bytes", null=True, blank=True
+    )
+
     fecha_subida = models.DateTimeField("fecha de subida", auto_now_add=True)
 
     class Meta:
@@ -383,6 +494,23 @@ class VersionArticulo(models.Model):
                 condition=Q(tamano_bytes__isnull=True)
                 | Q(tamano_bytes__gte=1, tamano_bytes__lte=10 * 1024 * 1024),
                 name="ck_version_articulo_tamano_max_10mb",
+            ),
+            # HU-32: el copyright también pesa máximo 10 MB, y solo la versión
+            # FINAL lo tiene, completo (ruta y tamaño). Las demás no tienen
+            # ninguno de sus datos: nunca queda un copyright "a medias".
+            models.CheckConstraint(
+                condition=Q(tamano_copyright_bytes__isnull=True)
+                | Q(tamano_copyright_bytes__gte=1, tamano_copyright_bytes__lte=10 * 1024 * 1024),
+                name="ck_version_copyright_tamano_max_10mb",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    Q(tipo="FINAL", tamano_copyright_bytes__isnull=False) & ~Q(ruta_copyright="")
+                ) | (
+                    ~Q(tipo="FINAL")
+                    & Q(ruta_copyright="", nombre_copyright="", tamano_copyright_bytes=None)
+                ),
+                name="ck_version_copyright_solo_en_final",
             ),
         ]
 

@@ -17,7 +17,9 @@ urlpatterns = [
     path("login/", LoginView.as_view(), name="login"),
 
     # POST /api/auth/refresh/  Vista que trae Simple JWT: recibe {"refresh": "..."}
-    # y devuelve {"access": "..."} con un token de acceso nuevo.
+    # y devuelve {"access": "...", "refresh": "..."}: un token de acceso nuevo
+    # y, por la rotación, un token de renovación nuevo. El usado queda en la
+    # lista negra, así que el front-end debe guardar el refresh nuevo.
     path("refresh/", TokenRefreshView.as_view(), name="refresh"),
 
     # GET  /api/auth/sesion/   Datos del usuario del token.

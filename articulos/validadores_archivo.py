@@ -38,6 +38,9 @@ def validar_pdf(archivo):
             "El tipo MIME del archivo debe ser application/pdf."
         )
 
+    if archivo.size == 0:
+        raise serializers.ValidationError("El archivo está vacío.")
+
     if archivo.size > MAX_BYTES_PDF:
         megas = archivo.size / (1024 * 1024)
         raise serializers.ValidationError(

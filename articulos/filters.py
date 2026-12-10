@@ -9,9 +9,13 @@ Se aplican con parámetros en la URL y se combinan con la paginación:
   - ArticuloCatalogoFilter (HU-18): agrega el filtro por autor para el catálogo
     del Comité y el Administrador. La búsqueda por texto (?search=) la hace
     SearchFilter, configurado en la vista.
+  - OrdenEstable (HU-18): el orden con ?ordering=, con desempate por id y
+    400 si se pide un campo que no existe.
 """
 
 import django_filters
+from rest_framework.exceptions import ValidationError
+from rest_framework.filters import OrderingFilter
 
 from core.models import LineaTematica
 from usuarios.models import Usuario
@@ -59,3 +63,45 @@ class ArticuloCatalogoFilter(ArticuloFilter):
 
     class Meta(ArticuloFilter.Meta):
         fields = ArticuloFilter.Meta.fields + ["autor"]
+
+
+class OrdenEstable(OrderingFilter):
+    """
+    Orden del catálogo con ?ordering= (HU-18).
+
+    Ejemplos:
+        ?ordering=titulo             A -> Z
+        ?ordering=-fecha_postulacion  del más reciente al más antiguo (por defecto)
+        ?ordering=estado,titulo       por estado y, dentro de cada uno, por título
+
+    Se diferencia de OrderingFilter de DRF en dos cosas:
+      1. Un campo que no está permitido responde 400 con las opciones, en
+         lugar de ignorarse en silencio. Es la misma regla de los filtros
+         (HU-09 y HU-17): el front-end detecta el error de inmediato.
+      2. Siempre desempata por id. Si dos artículos tienen el mismo título,
+         su orden queda fijo y la paginación no repite ni pierde filas
+         entre una página y la siguiente.
+    """
+
+    def get_ordering(self, request, queryset, view):
+        parametro = request.query_params.get(self.ordering_param)
+        if parametro:
+            campos = [campo.strip() for campo in parametro.split(",") if campo.strip()]
+            validos = self.remove_invalid_fields(queryset, campos, view, request)
+            invalidos = [campo for campo in campos if campo not in validos]
+            if invalidos or not campos:
+                opciones = ", ".join(view.ordering_fields)
+                raise ValidationError({
+                    self.ordering_param: [
+                        f"No se puede ordenar por: {', '.join(invalidos) or parametro}. "
+                        f"Opciones: {opciones} (con «-» delante para orden descendente)."
+                    ]
+                })
+            orden = validos
+        else:
+            orden = list(self.get_default_ordering(view) or [])
+
+        # Desempate por id, salvo que ya se haya pedido.
+        if orden and not any(campo.lstrip("-") == "id" for campo in orden):
+            orden.append("-id")
+        return orden

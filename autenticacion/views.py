@@ -17,6 +17,7 @@ from rest_framework.views import APIView
 from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from core.limites import LimitarIntentosMixin
 from usuarios.models import CodigoRecuperacion
 
 from .excepciones import PinInvalido, ServicioCorreoNoDisponible, SesionNoValida
@@ -36,7 +37,7 @@ MENSAJE_PIN_SOLICITADO = (
 )
 
 
-class LoginView(APIView):
+class LoginView(LimitarIntentosMixin, APIView):
     """
     POST /api/auth/login/   (HU-03)
 
@@ -46,11 +47,16 @@ class LoginView(APIView):
       - 200 OK: devuelve "access", "refresh" y los datos del usuario.
       - 400 Bad Request: faltan datos o el CAPTCHA no es válido.
       - 401 Unauthorized: correo o clave incorrectos, o usuario desactivado.
+      - 429 Too Many Requests: demasiados intentos desde la misma IP
+        (límite "login", core/limites.py).
       - 503 Service Unavailable: Google no respondió al verificar el CAPTCHA.
     """
 
     # Endpoint público: quien inicia sesión todavía no tiene token.
     permission_classes = [AllowAny]
+
+    # Límite de intentos por IP: frena a quien prueba claves una tras otra.
+    throttle_scope = "login"
 
     # No se autentica a nadie en esta ruta. Si el front-end enviara por error
     # un token viejo o vencido, no debe impedir que el usuario inicie sesión.
@@ -100,7 +106,7 @@ class SesionView(APIView):
         return Response(UsuarioSesionSerializer(request.user).data)
 
 
-class SolicitarPinView(APIView):
+class SolicitarPinView(LimitarIntentosMixin, APIView):
     """
     POST /api/auth/solicitar-pin/   (HU-06)
 
@@ -112,6 +118,8 @@ class SolicitarPinView(APIView):
         revelar qué correos están registrados.
       - 400 Bad Request: falta el correo, su formato no es válido o el
         CAPTCHA no es válido.
+      - 429 Too Many Requests: demasiadas solicitudes desde la misma IP
+        (límite "solicitar_pin", core/limites.py).
       - 503 Service Unavailable: Google no respondió al verificar el CAPTCHA,
         o el servidor de correo no aceptó el mensaje.
     """
@@ -119,6 +127,9 @@ class SolicitarPinView(APIView):
     # Endpoint público: quien olvidó su clave no puede iniciar sesión.
     permission_classes = [AllowAny]
     authentication_classes = []
+    
+    # Límite por IP: evita llenar de correos la bandeja de otras personas.
+    throttle_scope = "solicitar_pin"
 
     def post(self, request):
         # Paso 1: validar el correo y el CAPTCHA (400 o 503 si fallan).
@@ -141,20 +152,24 @@ class SolicitarPinView(APIView):
         )
 
 
-class ConfirmarPinView(APIView):
+class ConfirmarPinView(LimitarIntentosMixin, APIView):
     """
-    POST /api/auth/confirmar-pin/   (HU-07)
-
     Paso 2 de la recuperación de clave: verifica el PIN que llegó por correo
     y, si es válido, cambia la clave. El PIN queda usado y no sirve otra vez.
 
+    Al cambiar la clave se cierran todas las sesiones abiertas de la cuenta,
+    en cualquier dispositivo: sus tokens dejan de servir de inmediato.
+
     Respuestas:
-      - 200 OK: la clave se cambió; el usuario ya puede iniciar sesión con ella.
+      - 200 OK: la clave se cambió y se cerraron las sesiones anteriores; el
+                usuario ya puede iniciar sesión con la nueva clave.
       - 400 Bad Request:
           * datos con formato inválido (PIN que no son 6 dígitos, clave débil,
             claves que no coinciden): error en el campo correspondiente;
           * PIN que no sirve: "El código no es válido o ya venció..." en
             "detail", el mismo mensaje sin importar la causa.
+      - 429 Too Many Requests: demasiados intentos desde la misma IP
+            (límite "confirmar_pin", core/limites.py).
 
     No pide CAPTCHA: cada PIN admite solo 3 intentos y vence a los 15 minutos,
     y para obtener un PIN ya hay que pasar el CAPTCHA del paso 1 (HU-06).
@@ -163,6 +178,10 @@ class ConfirmarPinView(APIView):
     # Endpoint público: quien recupera su clave no puede iniciar sesión.
     permission_classes = [AllowAny]
     authentication_classes = []
+    
+    # Límite por IP, además de los 3 intentos de cada PIN: frena a quien
+    # pide PIN tras PIN para probar combinaciones.
+    throttle_scope = "confirmar_pin"
 
     def post(self, request):
         # Paso 1: validar el formato (400 por campo si falla; no gasta intentos).
@@ -198,9 +217,12 @@ class LogoutView(APIView):
       - 401 Unauthorized: el token no sirve: mal formado, vencido, ya
                           cerrado o es un token de acceso.
 
-    El token de acceso NO se puede invalidar: es un JWT sin estado y el
-    servidor no guarda una lista de ellos. Por eso dura poco (30 minutos,
-    SIMPLE_JWT en settings.py) y el front-end debe borrarlo al cerrar sesión.
+        
+    El token de acceso de esta sesión NO se puede invalidar uno por uno: es
+    un JWT sin estado y el servidor no guarda una lista de ellos. Por eso
+    dura poco (30 minutos, SIMPLE_JWT en settings.py) y el front-end debe
+    borrarlo al cerrar sesión. (Al cambiar la clave, en cambio, se invalidan
+    todos a la vez: ver autenticacion/tokens.py.)
 
     Se cierra SOLO la sesión de ese token: si el usuario inició sesión en
     otro dispositivo, esa otra sesión sigue abierta.

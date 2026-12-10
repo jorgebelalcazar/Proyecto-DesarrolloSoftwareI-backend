@@ -178,11 +178,32 @@ REST_FRAMEWORK = {
         # Si llega el encabezado X-Rol-Activo, el usuario debe tener ese rol (HU-04).
         "usuarios.permisos.ValidarRolActivo",
     ],
+    # Cuántos proxies hay delante de Django, para saber la IP real del
+    # cliente en el límite de intentos (core/limites.py):
+    #   - 0 en local: se usa REMOTE_ADDR;
+    #   - 1 en Render: se toma la última IP de X-Forwarded-For, la que agregó
+    #     el proxy de Render. Las que el cliente escriba antes se ignoran,
+    #     así nadie esquiva el límite inventando ese encabezado.
+    "NUM_PROXIES": int(os.getenv("NUM_PROXIES", "0")),
 }
 
 # ---------------------------------------------------------------------------
-# Tokens JWT (HU-03.1)
+# Límite de intentos en los formularios públicos (core/limites.py)
 # ---------------------------------------------------------------------------
+# Formato "cantidad/periodo": el periodo es second, min, hour o day.
+LIMITES_DE_INTENTOS = {
+    "login": os.getenv("LIMITE_LOGIN", "20/min"),
+    "registro": os.getenv("LIMITE_REGISTRO", "10/hour"),
+    "solicitar_pin": os.getenv("LIMITE_SOLICITAR_PIN", "5/hour"),
+    "confirmar_pin": os.getenv("LIMITE_CONFIRMAR_PIN", "10/hour"),
+}
+
+# En las pruebas automáticas se desactivan: cientos de pruebas inician sesión
+# desde la misma IP y chocarían con el límite. Las pruebas del límite
+# (core/test_limites.py) fijan sus propios valores con override_settings.
+if "test" in sys.argv:
+    LIMITES_DE_INTENTOS = {}
+
 SIMPLE_JWT = {
     # Token de acceso: acompaña cada petición. Dura poco para limitar el daño
     # si alguien lo roba.
@@ -191,6 +212,18 @@ SIMPLE_JWT = {
     "REFRESH_TOKEN_LIFETIME": timedelta(days=1),
     # Prefijo del encabezado: "Authorization: Bearer <token>".
     "AUTH_HEADER_TYPES": ("Bearer",),
+    # Revocación por cambio de clave (HU-07): cada token lleva una huella de
+    # la clave del usuario, y en cada petición se compara con la clave actual.
+    # Si la clave cambió (PIN de recuperación, changepassword...), todos los
+    # tokens de acceso emitidos antes dejan de servir de inmediato.
+    "CHECK_REVOKE_TOKEN": True,
+    # Rotación (HU-03): cada vez que se usa /api/auth/refresh/, se entrega un
+    # token de renovación NUEVO y el usado va a la lista negra. Un refresh
+    # robado sirve una sola vez: si el ladrón lo usa, el usuario legítimo
+    # recibe 401 al renovar y se nota el robo; si lo usa primero el usuario,
+    # el del ladrón ya no sirve.
+    "ROTATE_REFRESH_TOKENS": True,
+    "BLACKLIST_AFTER_ROTATION": True,
 }
 
 # ---------------------------------------------------------------------------

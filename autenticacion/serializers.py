@@ -2,7 +2,7 @@
 Serializadores de la autenticación.
 
 Contenido:
-  - validar_captcha:          verificación del CAPTCHA compartida (HU-03 y HU-06).
+  - validar_captcha:          verificación del CAPTCHA compartida (HU-01, HU-03 y HU-06).
   - LoginSerializer:          inicio de sesión (HU-03).
   - UsuarioSesionSerializer:  datos del usuario en la sesión (HU-03 y HU-04).
   - SolicitarPinSerializer:   solicitud del PIN de recuperación (HU-06).
@@ -23,8 +23,8 @@ def validar_captcha(token, request):
     """
     Verifica con Google el token de CAPTCHA del formulario.
 
-    La comparten el login (HU-03) y la solicitud del PIN (HU-06), que son
-    los formularios públicos que un bot podría atacar.
+    La comparten el registro de autores (HU-01), el login (HU-03) y la
+    solicitud del PIN (HU-06): los formularios públicos que un bot podría atacar.
 
     Resultados:
       - Si el CAPTCHA es válido, no hace nada.
