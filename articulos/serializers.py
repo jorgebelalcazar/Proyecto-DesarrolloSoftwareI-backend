@@ -20,6 +20,7 @@ Contenido:
 import logging
 
 from django.db import transaction
+from django.db.models import OuterRef, Subquery
 from django.utils import timezone
 from rest_framework import serializers
 
@@ -295,8 +296,14 @@ class ArticuloResumenSerializer(serializers.ModelSerializer):
         "id": 7, "titulo": "...",
         "linea_tematica": {"id": 1, "nombre": "Sistemas Inteligentes"},
         "estado": "POSTULADO", "estado_nombre": "Postulado",
+        "motivo_no_seleccionado": null,
         "conferencia": 1, "fecha_postulacion": "2027-02-10T15:30:00-05:00"
       }
+
+    "motivo_no_seleccionado" (HU-34.2a): solo en un artículo NO_SELECCIONADO,
+    la causa que guardó el historial, para el tooltip del badge ("venció el
+    plazo de corrección..." o "2 de 3 jurados negaron el aval..."). En los
+    demás estados es null.
     """
 
     # Línea temática con id y nombre, el formato de toda la API.
@@ -305,14 +312,47 @@ class ArticuloResumenSerializer(serializers.ModelSerializer):
     # Nombre del estado para mostrarlo; "estado" (el código) sirve para el color del badge.
     estado_nombre = serializers.CharField(source="get_estado_display", read_only=True)
 
+    motivo_no_seleccionado = serializers.SerializerMethodField()
+
     class Meta:
         model = Articulo
         fields = [
             "id", "titulo", "linea_tematica", "estado", "estado_nombre",
-            "conferencia", "fecha_postulacion",
+            "motivo_no_seleccionado", "conferencia", "fecha_postulacion",
         ]
         read_only_fields = fields
 
+    def get_motivo_no_seleccionado(self, articulo):
+        """
+        La observación del cambio a NO_SELECCIONADO (HU-34.2a), o None.
+
+        Los listados ya la traen en la misma consulta (anotar_motivo_no_seleccionado);
+        la ficha de un solo artículo la busca en el historial.
+        """
+        if articulo.estado != Articulo.Estado.NO_SELECCIONADO:
+            return None
+        if hasattr(articulo, "motivo_cierre"):
+            return articulo.motivo_cierre
+        fila = articulo.historial.filter(estado_nuevo=Articulo.Estado.NO_SELECCIONADO).last()
+        return fila.observacion if fila else None
+
+
+def anotar_motivo_no_seleccionado(queryset):
+    """
+    Agrega a cada artículo del listado la causa de su NO_SELECCIONADO (HU-34.2a).
+
+    Subquery trae la observación de la última fila NO_SELECCIONADO del
+    historial en la MISMA consulta del listado: no hace una consulta por fila
+    (sin problema N+1). Queda en el atributo "motivo_cierre".
+    """
+    ultima = (
+        HistorialEstado.objects.filter(
+            articulo=OuterRef("pk"), estado_nuevo=Articulo.Estado.NO_SELECCIONADO
+        )
+        .order_by("-fecha", "-id")
+        .values("observacion")[:1]
+    )
+    return queryset.annotate(motivo_cierre=Subquery(ultima))
 
 class AutorResponsableSerializer(serializers.ModelSerializer):
     """

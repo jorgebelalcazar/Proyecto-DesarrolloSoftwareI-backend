@@ -57,6 +57,7 @@ from .serializers import (
     SubirVersionInicialSerializer,
     VersionArticuloSerializer,
     VersionFinalSerializer,
+        anotar_motivo_no_seleccionado,
     guardar_coautores,
 )
 
@@ -146,10 +147,10 @@ class ArticulosView(generics.ListCreateAPIView):
         select_related (HU-18.1, criterio 3: respuesta en <= 1.5 s) trae la
         línea temática y el autor responsable en la MISMA consulta, con dos
         JOIN. Sin esto, cada fila haría dos consultas más (problema N+1).
+        La causa de un NO_SELECCIONADO (HU-34.2a) también llega en esa consulta.
         """
-        return Articulo.objects.select_related("linea_tematica", "autor_responsable").order_by(
-            "-fecha_postulacion", "-id"
-        )
+        queryset = Articulo.objects.select_related("linea_tematica", "autor_responsable")
+        return anotar_motivo_no_seleccionado(queryset).order_by("-fecha_postulacion", "-id")
 
     def perform_create(self, serializer):
         """El autor responsable es siempre el usuario del token, nunca uno enviado."""
@@ -269,18 +270,17 @@ class MisArticulosView(generics.ListAPIView):
         select_related (HU-17, criterio 2: respuesta en <= 1.5 s) trae la
         línea temática en la MISMA consulta, con un JOIN. Sin esto, la tabla
         haría una consulta adicional por cada artículo para leer el nombre
-        de su línea (el problema N+1).
+        de su línea (el problema N+1). La causa de un NO_SELECCIONADO
+        (HU-34.2a) también llega en esa consulta.
 
         El orden incluye "id" para que la paginación sea estable: dos
         artículos postulados en el mismo instante no se repiten ni se
         pierden entre páginas.
         """
-        return (
-            Articulo.objects.filter(autor_responsable=self.request.user)
-            .select_related("linea_tematica")
-            .order_by("-fecha_postulacion", "-id")
+        queryset = Articulo.objects.filter(autor_responsable=self.request.user).select_related(
+            "linea_tematica"
         )
-
+        return anotar_motivo_no_seleccionado(queryset).order_by("-fecha_postulacion", "-id")
 
 class VersionesArticuloView(generics.GenericAPIView):
     """

@@ -1,167 +1,148 @@
 """
-Cierre automático de artículos como NO_SELECCIONADO (HU-34.1a y HU-34.1b).
+Cierre de artículos como NO_SELECCIONADO por plazo vencido (HU-34).
 
-Un artículo pasa a NO_SELECCIONADO cuando ocurre cualquiera de estas causas
-en sus fases de corrección o avales:
-1. Vence el plazo de corrección (limite_correccion) sin que el autor haya
-   subido una versión CORRECCION mientras el artículo sigue APROBADO.
-2. Vence el plazo de versión final (limite_version_final) sin que el autor haya
-   subido una versión FINAL mientras el artículo sigue CON_AVAL_PRESENTACION.
-3. Dos o más jurados registraron su aval como DENEGADO en la fase de
-   PRESENTACION (estando APROBADO) o PUBLICACION (estando CON_AVAL_PRESENTACION).
+Un artículo pasa a NO_SELECCIONADO por una de dos causas (criterio 1):
 
-Cada transición corre dentro de una transacción con bloqueo de fila
-(select_for_update) y deja su motivo registrado en la tabla historial_estado.
+  (a) Vence su plazo SIN la entrega que le tocaba:
+
+      | Estado                | Plazo de su edición   | Entrega que lo salva     |
+      |-----------------------|-----------------------|--------------------------|
+      | APROBADO              | limite_correccion     | versión CORRECCION (HU-30)|
+      | CON_AVAL_PRESENTACION | limite_version_final  | versión FINAL (HU-32)    |
+
+      El instante exacto del límite todavía cuenta como dentro del plazo,
+      igual que en la carga de la HU-30 y la HU-32: se cierra solo después.
+      Esa causa es la que aplica este archivo.
+
+  (b) 2 de 3 jurados niegan el aval de presentación o de publicación. Esa
+      causa NO está aquí: la aplica el motor de avales (revisiones/aval.py)
+      en el mismo instante en que se registra el segundo DENEGADO. Así el
+      artículo nunca queda esperando un cierre que ya se decidió.
+
+Cada cierre deja su fila en HISTORIAL_ESTADO con el motivo (criterio 2). Si
+lo ejecuta el sistema solo (comando cerrar_plazos), el usuario queda vacío.
+
+NO_SELECCIONADO es un estado final (criterio 3): ninguna operación lo acepta
+(versión corregida, versión final ni avales), así que el artículo ya no
+avanza a CON_AVAL_PUBLICACION, que es el estado que se programa en la agenda.
+
+Se revisan TODAS las ediciones, no solo la vigente: un artículo de una
+edición anterior que quedó pendiente también se cierra.
 """
 
+from dataclasses import dataclass
+
 from django.db import transaction
+from django.db.models import Exists, OuterRef, Q
 from django.utils import timezone
-from rest_framework.exceptions import NotFound
 
 from articulos.models import Articulo, VersionArticulo
 
-from .evaluacion import MAYORIA_PARA_APROBAR
-from .excepciones import EvaluacionNoSeleccionadoNoDisponible
-from .models import Aval
-from .reglas import JURADOS_POR_ARTICULO
+
+@dataclass(frozen=True)
+class Plazo:
+    """El plazo que vigila el cierre en un estado del artículo."""
+
+    nombre: str        # para el motivo: "corrección"
+    campo_limite: str  # campo de la conferencia: "limite_correccion"
+    entrega: str       # tipo de versión que cumple el plazo
+    falta: str         # para el motivo: lo que el autor no entregó
 
 
-def evaluar_motivo_no_seleccionado(articulo, ahora=None):
+PLAZOS = {
+    Articulo.Estado.APROBADO: Plazo(
+        nombre="corrección",
+        campo_limite="limite_correccion",
+        entrega=VersionArticulo.Tipo.CORRECCION,
+        falta="la versión corregida",
+    ),
+    Articulo.Estado.CON_AVAL_PRESENTACION: Plazo(
+        nombre="versión final",
+        campo_limite="limite_version_final",
+        entrega=VersionArticulo.Tipo.FINAL,
+        falta="la versión final y el copyright",
+    ),
+}
+
+
+def motivo_no_seleccionado(articulo, ahora):
     """
-    Evalúa si el artículo cumple alguna causal de HU-34 (HU-34.1a).
+    Por qué el artículo debe pasar a NO_SELECCIONADO, o None si todavía no.
 
-    Devuelve el texto del motivo si debe pasar a NO_SELECCIONADO, o None si
-    todavía está dentro de plazo y no acumula 2 votos en contra.
+    Ejemplo: "No seleccionado: venció el plazo de corrección (15/05/2027 23:59)
+    sin entregar la versión corregida (HU-34)."
+    """
+    plazo = PLAZOS.get(articulo.estado)
+    if plazo is None:
+        return None
+    limite = getattr(articulo.conferencia, plazo.campo_limite)
+    if ahora <= limite:
+        return None
+    if articulo.versiones.filter(tipo=plazo.entrega).exists():
+        return None
+
+    local = timezone.localtime(limite)
+    return (
+        f"No seleccionado: venció el plazo de {plazo.nombre} ({local:%d/%m/%Y %H:%M}) "
+        f"sin entregar {plazo.falta} (HU-34)."
+    )
+
+
+def ids_candidatos(ahora):
+    """
+    Ids de los artículos con el plazo vencido y sin su entrega, en UNA consulta.
+
+    Exists(...) pregunta en la misma consulta si el artículo tiene la versión
+    que le tocaba: no se recorren los artículos uno por uno.
+    """
+    filtro = Q(pk__in=[])
+    for estado, plazo in PLAZOS.items():
+        tiene_entrega = Exists(
+            VersionArticulo.objects.filter(articulo=OuterRef("pk"), tipo=plazo.entrega)
+        )
+        filtro |= Q(estado=estado, **{f"conferencia__{plazo.campo_limite}__lt": ahora}) & ~tiene_entrega
+    return list(Articulo.objects.filter(filtro).order_by("id").values_list("id", flat=True))
+
+
+def cerrar_plazos_vencidos(usuario=None, ahora=None):
+    """
+    Pasa a NO_SELECCIONADO los artículos con el plazo vencido y sin entrega.
+
+    Cada artículo se cierra en su propia transacción, con su fila bloqueada
+    (select_for_update), y la regla se revisa OTRA VEZ dentro del bloqueo:
+    si el autor subió su versión justo antes, ya no se cierra. La carga de
+    la HU-30 y la HU-32 bloquea la misma fila, así que nunca se cruzan.
+
+    Se puede ejecutar las veces que sea: un artículo ya cerrado no vuelve a
+    ser candidato, y no se repiten filas en el historial.
+
+    Devuelve:
+      {"candidatos": 3,
+       "no_seleccionados": [{"id": 7, "titulo": "...", "estado_anterior": "APROBADO",
+                             "motivo": "No seleccionado: venció el plazo de ..."}]}
     """
     ahora = ahora or timezone.now()
-    conferencia = articulo.conferencia
+    candidatos = ids_candidatos(ahora)
 
-    if articulo.estado == Articulo.Estado.APROBADO:
-        denegados = Aval.objects.filter(
-            revision__articulo=articulo,
-            tipo=Aval.Tipo.PRESENTACION,
-            decision=Aval.Decision.DENEGADO,
-        ).count()
-        if denegados >= MAYORIA_PARA_APROBAR:
-            return (
-                f"No seleccionado: {denegados} de {JURADOS_POR_ARTICULO} "
-                f"jurados negaron el aval de presentación (HU-34)."
+    cerrados = []
+    for articulo_id in candidatos:
+        with transaction.atomic():
+            articulo = (
+                Articulo.objects.select_for_update(of=("self",))
+                .select_related("conferencia")
+                .get(pk=articulo_id)
             )
+            motivo = motivo_no_seleccionado(articulo, ahora)
+            if motivo is None:
+                continue
 
-        tiene_correccion = articulo.versiones.filter(
-            tipo=VersionArticulo.Tipo.CORRECCION
-        ).exists()
-        if ahora > conferencia.limite_correccion and not tiene_correccion:
-            return (
-                "No seleccionado: venció el plazo de corrección sin entrega de "
-                "versión corregida (HU-34)."
-            )
+            estado_anterior = articulo.estado
+            articulo.cambiar_estado(Articulo.Estado.NO_SELECCIONADO, usuario, observacion=motivo)
+            cerrados.append({
+                "id": articulo.id,
+                "titulo": articulo.titulo,
+                "estado_anterior": estado_anterior,
+                "motivo": motivo,
+            })
 
-    elif articulo.estado == Articulo.Estado.CON_AVAL_PRESENTACION:
-        denegados = Aval.objects.filter(
-            revision__articulo=articulo,
-            tipo=Aval.Tipo.PUBLICACION,
-            decision=Aval.Decision.DENEGADO,
-        ).count()
-        if denegados >= MAYORIA_PARA_APROBAR:
-            return (
-                f"No seleccionado: {denegados} de {JURADOS_POR_ARTICULO} "
-                f"jurados negaron el aval de publicación (HU-34)."
-            )
-
-        tiene_final = articulo.versiones.filter(
-            tipo=VersionArticulo.Tipo.FINAL
-        ).exists()
-        if ahora > conferencia.limite_version_final and not tiene_final:
-            return (
-                "No seleccionado: venció el plazo de versión final sin entrega de "
-                "versión final (HU-34)."
-            )
-
-    return None
-
-
-def procesar_articulo_no_seleccionado(articulo_id, usuario, ahora=None):
-    """
-    Evalúa y transiciona un artículo a NO_SELECCIONADO de forma atómica (HU-34.1b).
-
-    Bloquea únicamente la fila del artículo con select_for_update(of=("self",))
-    para evitar transiciones duplicadas si dos peticiones evalúan el mismo
-    artículo simultáneamente.
-    """
-    ahora = ahora or timezone.now()
-    with transaction.atomic():
-        articulo = (
-            Articulo.objects.select_for_update(of=("self",))
-            .select_related("conferencia")
-            .get(pk=articulo_id)
-        )
-        motivo = evaluar_motivo_no_seleccionado(articulo, ahora=ahora)
-        if motivo is None:
-            return None
-
-        articulo.cambiar_estado(
-            Articulo.Estado.NO_SELECCIONADO,
-            usuario,
-            observacion=motivo,
-        )
-
-    return {
-        "id": articulo.id,
-        "titulo": articulo.titulo,
-        "estado": articulo.estado,
-        "estado_nombre": articulo.get_estado_display(),
-        "motivo": motivo,
-    }
-
-
-def evaluar_no_seleccionados(conferencia, usuario, articulo_id=None, ahora=None):
-    """
-    Evalúa los artículos candidatos de la edición vigente (o un artículo puntual)
-    y cambia a NO_SELECCIONADO aquellos que cumplan las causales de la HU-34.
-    """
-    ahora = ahora or timezone.now()
-
-    if articulo_id is not None:
-        articulo = Articulo.objects.select_related("conferencia").filter(pk=articulo_id).first()
-        if articulo is None:
-            raise NotFound("No existe un artículo con ese id.")
-        conferencia_objetivo = articulo.conferencia
-        ids_candidatos = [articulo.id]
-    else:
-        if conferencia is None:
-            raise EvaluacionNoSeleccionadoNoDisponible(
-                "No hay una edición vigente de la conferencia."
-            )
-        conferencia_objetivo = conferencia
-        ids_candidatos = list(
-            Articulo.objects.filter(
-                conferencia=conferencia_objetivo,
-                estado__in=[
-                    Articulo.Estado.APROBADO,
-                    Articulo.Estado.CON_AVAL_PRESENTACION,
-                ],
-            )
-            .order_by("id")
-            .values_list("id", flat=True)
-        )
-
-    actualizados = []
-    for candidato_id in ids_candidatos:
-        resultado = procesar_articulo_no_seleccionado(
-            candidato_id, usuario=usuario, ahora=ahora
-        )
-        if resultado is not None:
-            actualizados.append(resultado)
-
-    return {
-        "conferencia": {
-            "id": conferencia_objetivo.id,
-            "nombre": conferencia_objetivo.nombre,
-        },
-        "resumen": {
-            "articulos_evaluados": len(ids_candidatos),
-            "articulos_no_seleccionados": len(actualizados),
-        },
-        "no_seleccionados": actualizados,
-    }
+    return {"candidatos": len(candidatos), "no_seleccionados": cerrados}

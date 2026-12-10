@@ -5,6 +5,7 @@ Cada historia agrega aquí su ruta, sin tocar config/urls.py:
   - HU-25: asignar-automatico/   (asignación automática de jurados)
   - HU-27: mis-asignaciones/     (bandeja del jurado) y <id>/ (una revisión)
   - HU-28: <id>/evaluar/         (registro de la evaluación)
+  - HU-34: evaluar-no-seleccionados/ (cierre por plazo vencido)
 """
 
 from django.urls import path
@@ -32,6 +33,11 @@ urlpatterns = [
     # POST /api/revisiones/{id}/evaluar/   (HU-28) El jurado entrega su evaluación.
     path("<int:pk>/evaluar/", RegistrarEvaluacionView.as_view(), name="evaluar"),
 
-    # POST /api/revisiones/evaluar-no-seleccionados/   (HU-34) Cierre por plazo vencido o >=2 avales denegados.
-    path("evaluar-no-seleccionados/", EvaluarNoSeleccionadosView.as_view(), name="evaluar-no-seleccionados"),
+    # POST /api/revisiones/evaluar-no-seleccionados/   (HU-34) El Comité cierra
+    # los artículos con el plazo vencido sin entrega (lo mismo que cerrar_plazos).
+    path(
+        "evaluar-no-seleccionados/",
+        EvaluarNoSeleccionadosView.as_view(),
+        name="evaluar-no-seleccionados",
+    ),
 ]
