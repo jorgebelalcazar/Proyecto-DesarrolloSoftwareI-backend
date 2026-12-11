@@ -14,8 +14,11 @@ responsable, artículo deshabilitado o fuera de plazo, y reglas en la base
 de datos.
 """
 
+import json
 from datetime import timedelta
+from unittest.mock import patch
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.db import IntegrityError
 from django.urls import reverse
 from django.utils import timezone
@@ -75,17 +78,25 @@ class CoautoresArticuloTests(APITestCase):
 
     def setUp(self):
         self.client.force_authenticate(user=self.autor)
+        # La postulación sube el PDF (HU-16): aquí no se conecta con Supabase.
+        patch("articulos.views.subir_pdf_articulo", return_value="articulos/1/m.pdf").start()
+        self.addCleanup(patch.stopall)
 
     def postular(self, coautores):
-        """Atajo: POST /api/articulos/ con la lista de coautores indicada."""
+        """
+        Atajo: POST multipart /api/articulos/ con su PDF y la lista de coautores.
+
+        En multipart, "coautores" viaja como texto JSON (ver CrearArticuloSerializer).
+        """
         datos = {
             "titulo": "Redes neuronales para el monitoreo agrícola",
             "resumen": "Este trabajo propone una arquitectura ligera.",
             "palabras_clave": "redes neuronales, agricultura",
             "linea_tematica": self.linea.id,
-            "coautores": coautores,
+            "coautores": json.dumps(coautores),
+            "archivo": SimpleUploadedFile("m.pdf", b"%PDF-1.7", content_type="application/pdf"),
         }
-        return self.client.post(reverse("articulos:lista"), datos, format="json")
+        return self.client.post(reverse("articulos:lista"), datos, format="multipart")
 
     def crear_articulo(self, *coautores, autor=None):
         """Crea un artículo directamente en la base de datos, con sus coautores."""
@@ -158,6 +169,22 @@ class CoautoresArticuloTests(APITestCase):
             respuesta.data["coautores"][1]["correo"],
             ["Este es el correo del autor responsable, que ya firma el artículo: "
              "no lo agregue como coautor."],
+        )
+        self.assertFalse(Articulo.objects.exists())
+
+    def test_coautores_en_un_texto_que_no_es_json_devuelven_400(self):
+        datos = {
+            "titulo": "Título", "resumen": "Resumen.", "palabras_clave": "redes",
+            "linea_tematica": self.linea.id, "coautores": "[{no es json",
+            "archivo": SimpleUploadedFile("m.pdf", b"%PDF-1.7", content_type="application/pdf"),
+        }
+
+        respuesta = self.client.post(reverse("articulos:lista"), datos, format="multipart")
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(
+            respuesta.data["coautores"],
+            ["Los coautores deben enviarse como una lista en formato JSON."],
         )
         self.assertFalse(Articulo.objects.exists())
 
