@@ -17,6 +17,7 @@ Contenido:
   - DeshabilitarArticuloSerializer y DeshabilitacionSerializer: retiro por el comité (HU-21).
 """
 
+import json
 import logging
 
 from django.db import transaction
@@ -157,23 +158,26 @@ class CoautoresArticuloSerializer(serializers.Serializer):
 # ===========================================================================
 class CrearArticuloSerializer(serializers.ModelSerializer):
     """
-    Datos para postular un artículo (HU-14).
+    Datos para postular un artículo, con su PDF (HU-14 y HU-16).
 
-    Entrada (JSON):
+    Entrada (multipart/form-data), todo en UNA sola petición:
       - titulo:         máximo 200 caracteres.
       - resumen:        máximo 300 palabras.
       - palabras_clave: separadas por comas, por ejemplo "IA, redes, salud".
       - linea_tematica: id de una de las 5 líneas oficiales
                         (ver GET /api/lineas-tematicas/).
-      - coautores:      opcional (HU-15); lista de firmantes en orden,
-                        cada uno con nombre_completo, afiliacion y correo.
+      - archivo:        el PDF del manuscrito (obligatorio): .pdf,
+                        application/pdf, firma %PDF y máximo 10 MB.
+      - coautores:      opcional (HU-15); TEXTO con la lista en JSON, porque
+                        un formulario multipart no admite listas anidadas:
+                        '[{"nombre_completo": "...", "afiliacion": "...", "correo": "..."}]'
 
     Lo asigna el servidor, no el cliente: la conferencia (la edición vigente),
     el autor responsable (el usuario del token), el estado (POSTULADO) y la
     fecha de postulación. Si alguien los envía, se ignoran.
 
-    Salida: el artículo creado, con la línea temática como {id, nombre} y
-    sus coautores con su orden de firma.
+    Salida: el artículo creado, con la línea temática como {id, nombre},
+    sus coautores con su orden de firma y "pdf": la versión 1 registrada.
     """
 
     linea_tematica = serializers.PrimaryKeyRelatedField(
@@ -190,11 +194,22 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
     # una sola transacción (serializador anidado, HU-15.2).
     coautores = CoautorSerializer(many=True, required=False)
 
+    # El PDF llega con los datos (HU-16): o se crea todo, o nada. Lo sube y
+    # lo registra la vista (ArticulosView.perform_create).
+    archivo = serializers.FileField(
+        write_only=True,
+        error_messages={
+            "required": "Debe adjuntar el PDF del artículo.",
+            "empty": "El archivo está vacío.",
+            "invalid": "El archivo debe tener extensión .pdf.",
+        },
+    )
+
     class Meta:
         model = Articulo
         fields = [
             "id", "titulo", "resumen", "palabras_clave", "linea_tematica",
-            "coautores", "conferencia", "autor_responsable", "estado",
+            "coautores", "archivo", "conferencia", "autor_responsable", "estado",
             "fecha_postulacion",
         ]
         read_only_fields = [
@@ -203,6 +218,27 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
         # La columna admite 300 caracteres (modelo relacional), pero la HU-14
         # limita el título a 200: este límite es el que se valida en la API.
         extra_kwargs = {"titulo": {"max_length": MAX_CARACTERES_TITULO}}
+
+    def to_internal_value(self, data):
+        """
+        En un formulario multipart, "coautores" llega como texto JSON: se
+        convierte en lista antes de validar. Vacío equivale a sin coautores.
+        """
+        if hasattr(data, "getlist"):  # multipart: QueryDict con texto y archivos
+            data = data.dict()
+            texto = data.get("coautores")
+            if isinstance(texto, str):
+                try:
+                    data["coautores"] = json.loads(texto) if texto.strip() else []
+                except ValueError:
+                    raise serializers.ValidationError({
+                        "coautores": ["Los coautores deben enviarse como una lista en formato JSON."]
+                    })
+        return super().to_internal_value(data)
+
+    def validate_archivo(self, archivo):
+        """Extensión .pdf, MIME application/pdf, máximo 10 MB y firma %PDF (HU-16)."""
+        return validar_pdf(archivo)
 
     def validate_titulo(self, valor):
         """Título sin espacios sobrantes; no puede quedar vacío."""
@@ -284,7 +320,9 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
         artículo sin sus coautores ni sin la trazabilidad de su postulación.
         """
         # Los coautores no son una columna de "articulo": se guardan aparte.
+        # El PDF lo sube y lo registra la vista, dentro de la misma transacción.
         coautores = datos.pop("coautores", [])
+        datos.pop("archivo", None)
 
         # autor_responsable llega desde la vista: serializer.save(autor_responsable=...).
         with transaction.atomic():
@@ -306,8 +344,11 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
         """
         datos = super().to_representation(instance)
         datos["linea_tematica"] = LineaTematicaSerializer(instance.linea_tematica).data
+        # Al postular, la respuesta trae también la versión 1 del PDF (HU-16).
+        if "archivo" in self.fields:
+            version = instance.versiones.last()
+            datos["pdf"] = VersionArticuloSerializer(version).data if version else None
         return datos
-
 
 # ===========================================================================
 # HU-17: LISTADOS DE ARTÍCULOS
@@ -781,7 +822,14 @@ class EditarArticuloSerializer(CrearArticuloSerializer):
 
     El plazo y el estado DESHABILITADO los revisa la vista ANTES de validar
     (HU-20.2), con Articulo.motivo_no_editable().
+    
+    No recibe el PDF: la edición solo cambia datos. El PDF se reemplaza con
+    POST /api/articulos/{id}/versiones/ (HU-23).
     """
+    archivo = None  # quita el campo heredado de la postulación
+
+    class Meta(CrearArticuloSerializer.Meta):
+        fields = [campo for campo in CrearArticuloSerializer.Meta.fields if campo != "archivo"]
 
     def validate(self, datos):
         """

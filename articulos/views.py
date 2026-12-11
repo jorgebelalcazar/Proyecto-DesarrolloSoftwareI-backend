@@ -1,11 +1,11 @@
 """
 Vistas (endpoints) del dominio de artículos.
 
-  POST /api/articulos/                      -> postular un artículo (HU-14).
+  POST /api/articulos/                      -> postular un artículo con su PDF (HU-14 y HU-16).
   GET  /api/articulos/                      -> catálogo con filtros (HU-18).
   GET y PUT /api/articulos/{id}/coautores/  -> coautores del artículo (HU-15).
   GET /api/articulos/mis-articulos/         -> artículos del autor (HU-17).
-  POST /api/articulos/{id}/versiones/       -> subir el PDF inicial (HU-16).
+  POST /api/articulos/{id}/versiones/       -> reemplazar el PDF inicial (HU-23).
   GET /api/articulos/{id}/                  -> ficha completa del artículo (HU-19).
   PUT y PATCH /api/articulos/{id}/          -> modificar el artículo propio (HU-20).
   PATCH /api/articulos/{id}/deshabilitar/   -> retirar el artículo (HU-21, Comité).
@@ -22,7 +22,7 @@ from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework import generics, status
 from rest_framework.filters import SearchFilter
-from rest_framework.parsers import MultiPartParser
+from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
 
 from core.paginacion import PaginacionEstandar
@@ -71,10 +71,12 @@ class ArticulosView(generics.ListCreateAPIView):
 
     La misma ruta atiende dos operaciones, cada una para un rol distinto:
 
-    POST: postular un artículo (HU-14), solo con rol activo AUTOR.
-      Lo crea en estado POSTULADO, a nombre del usuario del token y en la
-      edición vigente de la conferencia, con sus coautores (HU-15) y la
-      primera fila del historial de estados.
+    POST: postular un artículo CON su PDF (HU-14 y HU-16), solo con rol
+      activo AUTOR, en una sola petición multipart/form-data (ver
+      CrearArticuloSerializer). Lo crea en estado POSTULADO, a nombre del
+      usuario del token y en la edición vigente, con sus coautores (HU-15),
+      la primera fila del historial y la versión 1 del PDF. O se guarda
+      todo, o nada: nunca queda un artículo sin su PDF.
 
     GET: catálogo de TODOS los artículos (HU-18), solo con rol activo ADMIN
       o COMITE, paginado y con filtros combinables (HU-18.2):
@@ -90,15 +92,22 @@ class ArticulosView(generics.ListCreateAPIView):
 
     Respuestas:
       - 200 OK:           GET; página de artículos (count, next, previous, results).
-      - 201 Created:      POST; el artículo creado, con sus coautores.
-      - 400 Bad Request:  POST con un campo inválido o la postulación cerrada;
-                          GET con un filtro de valor inexistente o un
-                          ?ordering= que no está permitido.
+      - 201 Created:      POST; el artículo creado, con sus coautores y "pdf".
+      - 400 Bad Request:  POST con un campo inválido, sin PDF o con un PDF
+                          inválido (error en "archivo"), o la postulación
+                          cerrada; GET con un filtro de valor inexistente o
+                          un ?ordering= que no está permitido.
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no corresponde a la operación.
+      - 503 Service Unavailable: POST; Supabase Storage no respondió (no
+                          se guarda nada).
     """
 
     pagination_class = PaginacionEstandar
+
+    # Postular llega como multipart (datos + PDF). Se acepta JSON para que
+    # una petición sin archivo reciba el 400 claro de "archivo" y no un 415.
+    parser_classes = [MultiPartParser, JSONParser]
 
     # Rol activo por operación; lo revisa RequiereRolActivo.
     permission_classes = [RequiereRolActivo]
@@ -154,8 +163,36 @@ class ArticulosView(generics.ListCreateAPIView):
         return anotar_motivo_no_seleccionado(queryset).order_by("-fecha_postulacion", "-id")
 
     def perform_create(self, serializer):
-        """El autor responsable es siempre el usuario del token, nunca uno enviado."""
-        serializer.save(autor_responsable=self.request.user)
+        """
+        Crea el artículo y registra su PDF en UNA transacción (HU-14 y HU-16).
+
+        Para este momento los datos y el PDF ya se validaron (incluido el
+        plazo): no se sube nada si algo está mal. Luego, en una transacción:
+          1. se crea el artículo con sus coautores y su historial; el autor
+             responsable es siempre el usuario del token, nunca uno enviado;
+          2. se sube el PDF al bucket privado (503 si Supabase falla);
+          3. se registra como la versión 1 INICIAL.
+        Si cualquier paso falla, la transacción se deshace y no queda el
+        artículo; si el PDF ya había subido, se borra del bucket.
+
+        La subida va dentro de la transacción: el artículo recién creado no
+        lo ve nadie más hasta el final, así que no bloquea a otros usuarios.
+        """
+        archivo = serializer.validated_data.pop("archivo")
+        ruta = None
+        try:
+            with transaction.atomic():
+                articulo = serializer.save(autor_responsable=self.request.user)
+                try:
+                    ruta = subir_pdf_articulo(articulo.id, archivo)
+                except Exception as error:
+                    logger.exception("No se pudo subir el PDF del artículo %s.", articulo.id)
+                    raise AlmacenamientoNoDisponible() from error
+                registrar_version_inicial(articulo.id, ruta, archivo)
+        except Exception:
+            if ruta:
+                borrar_pdf_huerfano(ruta)
+            raise
 
 
 class CoautoresArticuloView(generics.GenericAPIView):
@@ -301,8 +338,8 @@ class VersionesArticuloView(generics.GenericAPIView):
     Quién puede consultar: los mismos que ven la ficha del artículo (HU-19):
     el Comité, el Administrador y su autor responsable (criterio 1).
 
-    POST: sube el PDF del artículo a Supabase Storage y lo registra en
-    VERSION_ARTICULO como una versión INICIAL:
+    POST: sube un nuevo PDF del artículo a Supabase Storage y lo registra en
+      - la versión 1 ya llega con la postulación (POST /api/articulos/);
       - la primera carga es la versión 1 (HU-16);
       - cada reemplazo antes del cierre es la versión siguiente: 2, 3...
         Las versiones anteriores y sus archivos se conservan (HU-23).
