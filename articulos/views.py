@@ -40,6 +40,7 @@ from .excepciones import (
 )
 from .filters import ArticuloCatalogoFilter, ArticuloFilter, OrdenEstable
 from .models import Articulo, ArticuloYaDeshabilitado, VersionArticulo
+from .notificaciones import avisar_deshabilitacion
 from .permisos import EsAutorResponsable, PuedeVerArticulo
 from .serializers import (
     ArticuloCatalogoSerializer,
@@ -178,17 +179,18 @@ class CoautoresArticuloView(generics.GenericAPIView):
 
     Respuestas:
       - 200 OK:           {"articulo": id, "coautores": [...]} en orden de firma.
-      - 400 Bad Request:  un coautor con datos inválidos o un correo repetido
-                          (error en la fila), o el artículo ya no se puede
-                          modificar: deshabilitado o plazo vencido ("detail").
+      - 400 Bad Request:  un coautor con datos inválidos, un correo repetido o
+                          el del autor responsable (error en la fila), o el
+                          artículo ya no se puede modificar: deshabilitado
+                          o plazo vencido ("detail").
       - 401 Unauthorized: no se envió un token válido.
       - 403 Forbidden:    el rol activo no es AUTOR, o el artículo es de otro autor.
       - 404 Not Found:    no existe un artículo con ese id.
     """
 
-    # select_related trae la conferencia en la misma consulta: se usa para
-    # revisar el plazo de postulación.
-    queryset = Articulo.objects.select_related("conferencia")
+    # select_related trae la conferencia y el autor en la misma consulta: se
+    # usan para revisar el plazo de postulación y que el autor no sea coautor.
+    queryset = Articulo.objects.select_related("conferencia", "autor_responsable")
 
     # Dos permisos, en orden: rol activo AUTOR (antes de buscar el artículo)
     # y, con el artículo ya encontrado, que sea su autor responsable.
@@ -216,8 +218,11 @@ class CoautoresArticuloView(generics.GenericAPIView):
         if motivo:
             raise ArticuloNoEditable(motivo)
 
-        # Paso 3: validar la lista recibida (400 con el error en cada fila).
-        serializer = CoautoresArticuloSerializer(data=request.data)
+        # Paso 3: validar la lista recibida (400 con el error en cada fila). El
+        # correo del autor responsable no puede ir en la lista.
+        serializer = CoautoresArticuloSerializer(
+            data=request.data, context={"correo_autor": articulo.autor_responsable.correo}
+        )
         serializer.is_valid(raise_exception=True)
 
         # Paso 4: reemplazar la lista en una transacción.
@@ -765,7 +770,8 @@ class DeshabilitarArticuloView(generics.GenericAPIView):
     PATCH /api/articulos/{id}/deshabilitar/   (HU-21)
 
     Retira el artículo de la conferencia de forma permanente, con un motivo
-    obligatorio que queda en el artículo y en el historial de estados.
+    obligatorio que queda en el artículo y en el historial de estados. Luego
+    le avisa al autor responsable por correo, con el motivo.
 
     Entrada (JSON): {"motivo": "..."}   de 10 a 1000 caracteres.
 
@@ -776,7 +782,9 @@ class DeshabilitarArticuloView(generics.GenericAPIView):
 
     Respuestas:
       - 200 OK:           el nuevo estado: {id, estado, estado_nombre, habilitado,
-                          motivo_deshabilitacion, fecha_deshabilitacion}.
+                          motivo_deshabilitacion, fecha_deshabilitacion,
+                          aviso_enviado}. "aviso_enviado" es false si el
+                          correo al autor no salió (el retiro igual quedó hecho).
       - 400 Bad Request:  falta el motivo o es muy corto (error en "motivo"),
                           o el artículo ya estaba deshabilitado ("detail").
       - 401 Unauthorized: no se envió un token válido.
@@ -786,7 +794,9 @@ class DeshabilitarArticuloView(generics.GenericAPIView):
     No hay operación para rehabilitar: el cambio es irreversible (criterio 2).
     """
 
-    queryset = Articulo.objects.all()
+    # El autor (destinatario del aviso) y la edición (nombre en el correo)
+    # llegan en la misma consulta.
+    queryset = Articulo.objects.select_related("autor_responsable", "conferencia")
     serializer_class = DeshabilitarArticuloSerializer
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
@@ -806,4 +816,8 @@ class DeshabilitarArticuloView(generics.GenericAPIView):
         except ArticuloYaDeshabilitado as error:
             raise DeshabilitacionNoPermitida(str(error)) from error
 
-        return Response(DeshabilitacionSerializer(articulo).data)
+        # Paso 4: avisar al autor por correo, ya con el retiro guardado. Si el
+        # correo falla, el retiro no se deshace: la respuesta lo indica.
+        datos = DeshabilitacionSerializer(articulo).data
+        datos["aviso_enviado"] = avisar_deshabilitacion(articulo)
+        return Response(datos)

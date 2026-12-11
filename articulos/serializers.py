@@ -76,23 +76,37 @@ class CoautorSerializer(serializers.ModelSerializer):
         return valor.lower()
 
 
-def validar_coautores(coautores):
+def validar_coautores(coautores, correo_autor=""):
     """
     Valida la lista completa de coautores y les asigna su orden de firma.
 
     Reglas (HU-15, criterio 3):
-      - Un correo no se repite en la lista. El error se marca en la fila
-        repetida, para que el front-end lo muestre junto a ese firmante:
-            {"coautores": [{}, {}, {"correo": ["Este correo ya está..."]}]}
+      - Un correo no se repite en la lista.
+      - El autor responsable no se agrega como coautor: ya firma el artículo
+        como su autor. "correo_autor" es su correo.
       - El orden de firma es la posición en la lista: el primero es 1, el
         segundo 2... Para reordenar, el front-end envía la lista en el
         nuevo orden. Así nunca hay posiciones repetidas ni saltos.
+
+    Cada error se marca en su fila, para que el front-end lo muestre junto
+    a ese firmante:
+        {"coautores": [{}, {}, {"correo": ["Este correo ya está..."]}]}
+
+    Todos los correos se comparan en minúsculas: los de los coautores los
+    pasa a minúsculas CoautorSerializer, y el del autor ya se guarda así al
+    registrarse (HU-01). "Ana@X.co" y "ana@x.co" son el mismo.
     """
-    # Paso 1: buscar correos repetidos; cada fila tiene su propio diccionario de errores.
+    # Paso 1: buscar correos repetidos o del autor; cada fila tiene su propio
+    # diccionario de errores.
     errores = []
     correos_vistos = set()
     for coautor in coautores:
-        if coautor["correo"] in correos_vistos:
+        if correo_autor and coautor["correo"] == correo_autor:
+            errores.append({"correo": [
+                "Este es el correo del autor responsable, que ya firma el artículo: "
+                "no lo agregue como coautor."
+            ]})
+        elif coautor["correo"] in correos_vistos:
             errores.append({"correo": ["Este correo ya está en la lista de coautores."]})
         else:
             errores.append({})
@@ -127,12 +141,15 @@ class CoautoresArticuloSerializer(serializers.Serializer):
 
     Entrada (JSON): {"coautores": [{...}, {...}]}
     Una lista vacía quita todos los coautores (artículo de un solo autor).
+
+    La vista pasa en el contexto "correo_autor": el correo del autor
+    responsable, que no puede ir en la lista.
     """
 
     coautores = CoautorSerializer(many=True)
 
     def validate_coautores(self, coautores):
-        return validar_coautores(coautores)
+        return validar_coautores(coautores, self.context.get("correo_autor", ""))
 
 
 # ===========================================================================
@@ -220,8 +237,20 @@ class CrearArticuloSerializer(serializers.ModelSerializer):
         return ", ".join(etiquetas)
 
     def validate_coautores(self, coautores):
-        """Correos sin repetir y orden de firma por posición (HU-15)."""
-        return validar_coautores(coautores)
+        """Correos sin repetir, sin el del autor, y orden de firma por posición (HU-15)."""
+        return validar_coautores(coautores, self.correo_del_autor())
+
+    def correo_del_autor(self):
+        """
+        Correo del autor responsable, que no puede ir como coautor (HU-15).
+
+        Al postular es el usuario del token; al editar (HU-20), el autor del
+        artículo que se modifica.
+        """
+        if self.instance is not None:
+            return self.instance.autor_responsable.correo
+        request = self.context.get("request")
+        return request.user.correo if request else ""
 
     def validate(self, datos):
         """

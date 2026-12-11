@@ -1,0 +1,30 @@
+{% comment %}
+Aviso al autor de que su artículo fue deshabilitado por el Comité (HU-21).
+Los estilos van en línea (style="...") porque muchos clientes de correo,
+como Gmail, ignoran las hojas de estilo. El motivo lo escribe una persona:
+Django lo escapa, así que no puede inyectar HTML en el correo.
+{% endcomment %}
+<!DOCTYPE html>
+<html lang="es">
+  <body style="margin:0; padding:24px; background:#f5f5f5; font-family:Arial, sans-serif; color:#222;">
+    <div style="max-width:480px; margin:0 auto; background:#ffffff; border-radius:8px; padding:32px;">
+      <h1 style="margin:0 0 16px; font-size:20px;">Tu artículo fue retirado</h1>
+      <p>Hola {{ nombres }},</p>
+      <p>El Comité científico de <strong>{{ conferencia }}</strong> retiró tu artículo de la conferencia.</p>
+      <p style="margin:16px 0 4px; color:#666; font-size:13px;">Artículo</p>
+      <p style="margin:0; font-weight:bold;">{{ titulo }}</p>
+      <p style="margin:16px 0 4px; color:#666; font-size:13px;">Fecha</p>
+      <p style="margin:0;">{{ fecha|date:"d/m/Y" }} a las {{ fecha|date:"H:i" }}</p>
+      <p style="margin:16px 0 4px; color:#666; font-size:13px;">Motivo</p>
+      <p style="margin:0; padding:12px; background:#fdf3f3; border-left:4px solid #c62828; white-space:pre-line;">{{ motivo }}</p>
+      <p style="margin-top:24px;">
+        Esta decisión es definitiva: el artículo ya no continúa en el proceso de revisión
+        ni en la agenda del evento. Se conserva en tu lista de artículos, con el estado
+        <strong>Deshabilitado</strong>.
+      </p>
+      <p style="color:#666; font-size:13px;">Si tienes dudas, comunícate con el Comité científico de la conferencia.</p>
+      <hr style="border:none; border-top:1px solid #eee; margin:24px 0;">
+      <p style="margin:0; color:#999; font-size:12px;">Nexo · Gestión científica de conferencias</p>
+    </div>
+  </body>
+</html>

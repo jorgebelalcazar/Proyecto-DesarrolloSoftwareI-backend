@@ -1,0 +1,17 @@
+{% autoescape off %}Hola {{ nombres }},
+
+El Comité científico de {{ conferencia }} retiró tu artículo de la conferencia.
+
+Artículo: {{ titulo }}
+Fecha: {{ fecha|date:"d/m/Y" }} a las {{ fecha|date:"H:i" }}
+
+Motivo:
+{{ motivo }}
+
+Esta decisión es definitiva: el artículo ya no continúa en el proceso de
+revisión ni en la agenda del evento. Se conserva en tu lista de artículos,
+con el estado "Deshabilitado".
+
+Si tienes dudas, comunícate con el Comité científico de la conferencia.
+
+Nexo · Gestión científica de conferencias{% endautoescape %}
