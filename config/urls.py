@@ -35,4 +35,9 @@ urlpatterns = [
 
     # Revisión y arbitraje: jurados, evaluaciones y veredicto (HU-24 a HU-29).
     path("api/revisiones/", include("revisiones.urls")),
+
+    # Agenda del evento: salas (HU-35) y, más adelante, la agenda (HU-36 a HU-40).
+    # Se monta en /api/ porque sus rutas tienen prefijos propios: /api/salas/,
+    # /api/agenda/...
+    path("api/", include("agenda.urls")),
 ]

@@ -1,8 +1,9 @@
 """
-Serializadores de la conferencia (HU-13) y de su rúbrica (HU-22.2).
+Serializadores de la conferencia (HU-13 y HU-35) y de su rúbrica (HU-22.2).
 
   - ConferenciaSerializer traduce la tabla "conferencia" a JSON y valida que
-    los plazos de las etapas vayan en orden cronológico estricto.
+    los plazos de las etapas vayan en orden cronológico estricto y que la
+    jornada diaria de la agenda sea coherente (HU-35).
   - CriterioEvaluacionSerializer y RubricaSerializer validan la rúbrica de
     evaluación de una edición.
 
@@ -16,6 +17,13 @@ from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
 
+from .jornada import (
+    DURACION_MAXIMA_MIN,
+    DURACION_MINIMA_MIN,
+    dias_de_la_agenda,
+    franjas_de_la_jornada,
+    franjas_del_bloque,
+)
 from .models import Conferencia, CriterioEvaluacion
 
 # Orden de los plazos: cada uno debe ser posterior al anterior.
@@ -29,10 +37,34 @@ ORDEN_DE_LOS_PLAZOS = [
      "Debe ser posterior al límite de corrección."),
 ]
 
+# Orden de la jornada diaria (HU-35), con el mismo formato de ORDEN_DE_LOS_PLAZOS.
+ORDEN_DE_LA_JORNADA = [
+    ("inicio_almuerzo", "hora_inicio_jornada",
+     "Debe ser posterior a la hora de inicio de la jornada."),
+    ("fin_almuerzo", "inicio_almuerzo",
+     "Debe ser posterior al inicio del almuerzo."),
+    ("hora_fin_jornada", "fin_almuerzo",
+     "Debe ser posterior al fin del almuerzo."),
+]
+
+CAMPOS_DE_LA_JORNADA = (
+    "hora_inicio_jornada", "inicio_almuerzo", "fin_almuerzo",
+    "hora_fin_jornada", "duracion_presentacion_min",
+)
+
+
+def hora_opcional():
+    """Hora de la jornada: se recibe "08:00" (o "08:00:00") y se responde "08:00"."""
+    return serializers.TimeField(
+        format="%H:%M",
+        required=False,
+        error_messages={"invalid": "Hora inválida. Use el formato HH:MM, por ejemplo 08:00."},
+    )
+
 
 class ConferenciaSerializer(serializers.ModelSerializer):
     """
-    Datos de una edición de la conferencia (HU-13).
+    Datos de una edición de la conferencia (HU-13 y HU-35).
 
     Entrada (JSON), todos obligatorios al crear (POST) o reemplazar (PUT):
       - nombre: por ejemplo "Nexo 2027".
@@ -40,9 +72,36 @@ class ConferenciaSerializer(serializers.ModelSerializer):
       - limite_postulacion, limite_revision, limite_correccion y
         limite_version_final: fecha y hora, "2027-03-15T23:59:00-05:00".
 
+    Jornada diaria de la agenda (HU-35), opcional; si no llega, queda la
+    jornada por defecto (08:00-12:00 y 14:00-18:00, presentaciones de 20 min):
+      - hora_inicio_jornada, inicio_almuerzo, fin_almuerzo y
+        hora_fin_jornada: horas "HH:MM", en ese orden.
+      - duracion_presentacion_min: minutos de cada presentación, de 5 a 240.
+
+    Salida, además de lo anterior (solo lectura):
+      - agenda_publicada: lo cambia la publicación de la agenda (HU-38).
+      - dias_agenda: días del evento con agenda, de lunes a viernes.
+      - franjas: las franjas de un día, [{"inicio": "08:00", "fin": "08:20"}, ...].
+
     Con PATCH se envían solo los campos que cambian, y el orden se valida
     junto con los valores que ya tiene la conferencia.
     """
+
+    hora_inicio_jornada = hora_opcional()
+    inicio_almuerzo = hora_opcional()
+    fin_almuerzo = hora_opcional()
+    hora_fin_jornada = hora_opcional()
+    duracion_presentacion_min = serializers.IntegerField(
+        required=False,
+        min_value=DURACION_MINIMA_MIN,
+        max_value=DURACION_MAXIMA_MIN,
+        error_messages={
+            "min_value": f"La duración debe ser de al menos {DURACION_MINIMA_MIN} minutos.",
+            "max_value": f"La duración no puede superar {DURACION_MAXIMA_MIN} minutos.",
+        },
+    )
+    dias_agenda = serializers.SerializerMethodField()
+    franjas = serializers.SerializerMethodField()
 
     class Meta:
         model = Conferencia
@@ -50,21 +109,36 @@ class ConferenciaSerializer(serializers.ModelSerializer):
             "id", "nombre", "fecha_inicio_evento", "fecha_fin_evento",
             "limite_postulacion", "limite_revision", "limite_correccion",
             "limite_version_final",
+            "hora_inicio_jornada", "inicio_almuerzo", "fin_almuerzo",
+            "hora_fin_jornada", "duracion_presentacion_min",
+            "agenda_publicada", "dias_agenda", "franjas",
         ]
-        read_only_fields = ["id"]
+        read_only_fields = ["id", "agenda_publicada"]
+
+    def get_dias_agenda(self, conferencia):
+        return dias_de_la_agenda(conferencia)
+
+    def get_franjas(self, conferencia):
+        return [
+            {"inicio": inicio.strftime("%H:%M"), "fin": fin.strftime("%H:%M")}
+            for inicio, fin in franjas_de_la_jornada(conferencia)
+        ]
 
     def valor(self, datos, campo):
         """
         Valor que tendrá el campo después de guardar: el que llegó en la
-        petición o, si no llegó (PATCH), el que ya tiene la conferencia.
+        petición; si no llegó, el que ya tiene la conferencia (PATCH) o, al
+        crearla, el valor por defecto del modelo (la jornada típica).
         """
         if campo in datos:
             return datos[campo]
-        return getattr(self.instance, campo, None)
-
+        if self.instance is not None:
+            return getattr(self.instance, campo)
+        return Conferencia._meta.get_field(campo).get_default()
     def validate(self, datos):
         """
-        Valida el orden cronológico estricto de las etapas (HU-13.2).
+        Valida el orden cronológico estricto de las etapas (HU-13.2) y la
+        jornada diaria de la agenda (HU-35).
 
         Cada error se reporta en el campo que quedó fuera de orden, para que
         el front-end lo muestre debajo del selector correspondiente.
@@ -93,10 +167,54 @@ class ConferenciaSerializer(serializers.ModelSerializer):
                 "Debe ser igual o posterior a la fecha de inicio del evento."
             ]
 
+        # Paso 4: la jornada diaria de la agenda (HU-35).
+        errores.update(self.errores_de_la_jornada(datos))
+
         if errores:
             raise serializers.ValidationError(errores)
         return datos
 
+    def errores_de_la_jornada(self, datos):
+        """
+        Valida la jornada diaria de la agenda (HU-35, criterio 2).
+
+        Reglas, cada error en el campo afectado:
+          1. Con la agenda ya publicada (HU-38), la jornada no cambia: las
+             presentaciones publicadas quedarían fuera de sus franjas.
+          2. hora_inicio_jornada < inicio_almuerzo < fin_almuerzo < hora_fin_jornada.
+          3. En la mañana y en la tarde cabe al menos una presentación.
+        """
+        # Regla 1: agenda publicada.
+        if self.instance is not None and self.instance.agenda_publicada:
+            return {
+                campo: ["La agenda ya está publicada: la jornada no se puede modificar."]
+                for campo in CAMPOS_DE_LA_JORNADA
+                if campo in datos and datos[campo] != getattr(self.instance, campo)
+            }
+
+        # Regla 2: orden de las horas.
+        errores = {}
+        for campo, anterior, mensaje in ORDEN_DE_LA_JORNADA:
+            if self.valor(datos, campo) <= self.valor(datos, anterior):
+                errores[campo] = [mensaje]
+        if errores:
+            return errores
+
+        # Regla 3: la duración cabe en la mañana y en la tarde.
+        duracion = self.valor(datos, "duracion_presentacion_min")
+        bloques = (
+            ("mañana", "hora_inicio_jornada", "inicio_almuerzo"),
+            ("tarde", "fin_almuerzo", "hora_fin_jornada"),
+        )
+        for nombre, desde, hasta in bloques:
+            inicio, fin = self.valor(datos, desde), self.valor(datos, hasta)
+            if not franjas_del_bloque(inicio, fin, duracion):
+                errores["duracion_presentacion_min"] = [
+                    f"Una presentación de {duracion} minutos no cabe en la {nombre} "
+                    f"({inicio:%H:%M} a {fin:%H:%M})."
+                ]
+                break
+        return errores
 
 # ===========================================================================
 # HU-22.2: RÚBRICA DE EVALUACIÓN
