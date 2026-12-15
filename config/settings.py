@@ -54,6 +54,7 @@ INSTALLED_APPS = [
     "conferencias",  # Ediciones de la conferencia y plazos de cada etapa (HU-13)
     "articulos",  # Postulación y gestión de artículos (HU-14 en adelante)
     "revisiones",  # Asignación de jurados, evaluaciones y veredicto (HU-24 a HU-29)
+    "agenda",  # Salas y agenda del evento (HU-35 a HU-40)
 ]
 
 # Modelo de usuario propio del proyecto.
