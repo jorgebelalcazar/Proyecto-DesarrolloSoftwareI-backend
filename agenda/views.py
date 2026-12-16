@@ -8,14 +8,17 @@ No hay DELETE: en la agenda (HU-36 y HU-37) las presentaciones quedan
 asignadas a una sala; borrarla las dejaría sin lugar.
 """
 
+from rest_framework import status
 from rest_framework import generics
 from rest_framework.exceptions import ValidationError
 
 from conferencias.models import Conferencia
-from usuarios.permisos import IsAdminOrComitePermission
-
+from usuarios.permisos import IsAdminOrComitePermission, BasePermission, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
 from .models import Sala
 from .serializers import SalaSerializer
+from .services.ia_agenda_service import generar_propuesta_agenda
 
 
 class SalasView(generics.ListCreateAPIView):
@@ -79,3 +82,37 @@ class SalaDetalleView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsAdminOrComitePermission]
     queryset = Sala.objects.all()
     http_method_names = ["get", "put", "patch", "head", "options"]
+    
+    
+class IsComiteOAdmin(BasePermission):
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        rol_activo = request.headers.get("X-Rol-Activo", "").upper()
+        if rol_activo in {"COMITE", "ADMIN"}:
+            if hasattr(user, "roles"):
+                return user.roles.filter(nombre__in=["COMITE", "ADMIN"]).exists()
+            return getattr(user, "rol", "").upper() in {"COMITE", "ADMIN"}
+        return getattr(user, "is_staff", False)
+
+
+class GenerarAgendaIAView(APIView):
+    permission_classes = [IsAuthenticated, IsComiteOAdmin]
+
+    def post(self, request):
+        conferencia = Conferencia.objects.vigente()
+        if conferencia is None:
+            return Response(
+                {"detail": "No existe una edición vigente de la conferencia."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            resultado = generar_propuesta_agenda(conferencia)
+        except ValueError as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        # En HU-36.1b validaremos 0 choques sobre resultado["propuesta"]
+        # y en HU-36.1c persistiremos en SESION y PRESENTACION en estado borrador.
+        return Response(resultado, status=status.HTTP_200_OK)
