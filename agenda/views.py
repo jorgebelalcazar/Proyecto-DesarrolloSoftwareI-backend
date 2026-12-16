@@ -13,13 +13,14 @@ from rest_framework import generics
 from rest_framework.exceptions import ValidationError
 
 from conferencias.models import Conferencia
-from usuarios.permisos import IsAdminOrComitePermission, BasePermission, IsAuthenticated
+from usuarios.permisos import IsAdminOrComitePermission
+from rest_framework.permissions import IsAuthenticated, BasePermission
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from .models import Sala
 from .serializers import SalaSerializer
 from .services.ia_agenda_service import generar_propuesta_agenda
-
+from .services.agenda_builder_service import ConflictoAgendaError, persistir_borrador_agenda
 
 class SalasView(generics.ListCreateAPIView):
     """
@@ -109,10 +110,21 @@ class GenerarAgendaIAView(APIView):
             )
 
         try:
-            resultado = generar_propuesta_agenda(conferencia)
-        except ValueError as exc:
+            resultado_ia = generar_propuesta_agenda(conferencia)
+            guardado = persistir_borrador_agenda(conferencia, resultado_ia["propuesta"])
+        except (ValueError, ConflictoAgendaError) as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
 
-        # En HU-36.1b validaremos 0 choques sobre resultado["propuesta"]
-        # y en HU-36.1c persistiremos en SESION y PRESENTACION en estado borrador.
-        return Response(resultado, status=status.HTTP_200_OK)
+        return Response(
+            {
+                "conferencia_id": conferencia.id,
+                "motor_utilizado": resultado_ia["motor_utilizado"],
+                "total_articulos_avalados": resultado_ia["total_articulos_avalados"],
+                "total_programados": resultado_ia["total_programados"],
+                "sesiones_creadas": guardado["sesiones_creadas"],
+                "presentaciones_creadas": guardado["presentaciones_creadas"],
+                "sesiones": guardado["sesiones"],
+                "propuesta": resultado_ia["propuesta"],
+            },
+            status=status.HTTP_201_CREATED,
+        )
