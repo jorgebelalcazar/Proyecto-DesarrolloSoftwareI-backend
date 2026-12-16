@@ -2,8 +2,9 @@
 Modelos del dominio "Conferencia y configuración".
 
 Este archivo define dos tablas del modelo relacional del Sprint 0:
-  - conferencia: cada fila es una edición del evento, con sus fechas y los
-    plazos de cada etapa del proceso científico (HU-13).
+  - conferencia: cada fila es una edición del evento, con sus fechas, los
+    plazos de cada etapa del proceso científico (HU-13) y la jornada diaria
+    de la agenda (HU-35).
   - criterio_evaluacion: la rúbrica con la que el comité evalúa los
     artículos de cada edición (HU-22.2).
 
@@ -15,17 +16,20 @@ Orden de las etapas (se valida en el serializador y en la base de datos):
                                                                       |
                                         fecha_inicio_evento <= fecha_fin_evento
 
-Los campos de la jornada de la agenda (hora_inicio_jornada, almuerzo,
-duracion_presentacion_min y agenda_publicada) también están en la entidad
-CONFERENCIA del modelo relacional, pero se agregan con su propia migración
-en la historia de usuario de la agenda, que es la que los usa.
+Orden de la jornada de cada día del evento (HU-35):
+
+    hora_inicio_jornada < inicio_almuerzo < fin_almuerzo < hora_fin_jornada
+
+Las franjas horarias de la agenda se calculan con esa jornada y la
+duración de cada presentación (ver jornada.py); no se guardan.
 """
+
+from datetime import time
 
 from django.db import models
 from django.db.models import F, Q
 from django.db.models.functions import Lower
 from django.utils import timezone
-
 
 class ConferenciaQuerySet(models.QuerySet):
     """Consultas de la tabla "conferencia"."""
@@ -75,8 +79,24 @@ class Conferencia(models.Model):
     # Hasta cuándo los autores pueden subir la versión corregida.
     limite_correccion = models.DateTimeField("límite de corrección")
 
-    # Hasta cuándo se recibe la versión final para la publicación.
+        # Hasta cuándo se recibe la versión final para la publicación.
     limite_version_final = models.DateTimeField("límite de versión final")
+
+    # --- Jornada diaria de la agenda (HU-35) --------------------------------
+    # La misma para cada día del evento, de lunes a viernes. Son horas de
+    # Colombia sin fecha (time). Los valores por defecto son una jornada
+    # típica: 08:00 a 12:00 y 14:00 a 18:00, con presentaciones de 20 minutos.
+    hora_inicio_jornada = models.TimeField("hora de inicio de la jornada", default=time(8, 0))
+    inicio_almuerzo = models.TimeField("inicio del almuerzo", default=time(12, 0))
+    fin_almuerzo = models.TimeField("fin del almuerzo", default=time(14, 0))
+    hora_fin_jornada = models.TimeField("hora de fin de la jornada", default=time(18, 0))
+    duracion_presentacion_min = models.PositiveSmallIntegerField(
+        "duración de cada presentación (minutos)", default=20
+    )
+
+    # La agenda se ve para autores y asistentes solo cuando el comité la
+    # publica (HU-38). Mientras sea False, es un borrador del comité.
+    agenda_publicada = models.BooleanField("agenda publicada", default=False)
 
     # Manager con la consulta de la edición vigente: Conferencia.objects.vigente()
     objects = ConferenciaQuerySet.as_manager()
@@ -109,6 +129,24 @@ class Conferencia(models.Model):
             models.CheckConstraint(
                 condition=Q(fecha_inicio_evento__lte=F("fecha_fin_evento")),
                 name="ck_conferencia_inicio_antes_fin_evento",
+            ),
+            # Jornada de la agenda en orden (HU-35).
+            models.CheckConstraint(
+                condition=Q(hora_inicio_jornada__lt=F("inicio_almuerzo")),
+                name="ck_conferencia_jornada_antes_almuerzo",
+            ),
+            models.CheckConstraint(
+                condition=Q(inicio_almuerzo__lt=F("fin_almuerzo")),
+                name="ck_conferencia_almuerzo_en_orden",
+            ),
+            models.CheckConstraint(
+                condition=Q(fin_almuerzo__lt=F("hora_fin_jornada")),
+                name="ck_conferencia_almuerzo_antes_fin_jornada",
+            ),
+            models.CheckConstraint(
+                condition=Q(duracion_presentacion_min__gte=5)
+                & Q(duracion_presentacion_min__lte=240),
+                name="ck_conferencia_duracion_5_a_240",
             ),
         ]
 
