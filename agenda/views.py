@@ -8,15 +8,19 @@ No hay DELETE: en la agenda (HU-36 y HU-37) las presentaciones quedan
 asignadas a una sala; borrarla las dejaría sin lugar.
 """
 
+from rest_framework import status
 from rest_framework import generics
 from rest_framework.exceptions import ValidationError
 
 from conferencias.models import Conferencia
 from usuarios.permisos import IsAdminOrComitePermission
-
+from rest_framework.permissions import IsAuthenticated, BasePermission
+from rest_framework.response import Response
+from rest_framework.views import APIView
 from .models import Sala
 from .serializers import SalaSerializer
-
+from .services.ia_agenda_service import generar_propuesta_agenda
+from .services.agenda_builder_service import ConflictoAgendaError, persistir_borrador_agenda
 
 class SalasView(generics.ListCreateAPIView):
     """
@@ -79,3 +83,48 @@ class SalaDetalleView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsAdminOrComitePermission]
     queryset = Sala.objects.all()
     http_method_names = ["get", "put", "patch", "head", "options"]
+    
+    
+class IsComiteOAdmin(BasePermission):
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        rol_activo = request.headers.get("X-Rol-Activo", "").upper()
+        if rol_activo in {"COMITE", "ADMIN"}:
+            if hasattr(user, "roles"):
+                return user.roles.filter(nombre__in=["COMITE", "ADMIN"]).exists()
+            return getattr(user, "rol", "").upper() in {"COMITE", "ADMIN"}
+        return getattr(user, "is_staff", False)
+
+
+class GenerarAgendaIAView(APIView):
+    permission_classes = [IsAuthenticated, IsComiteOAdmin]
+
+    def post(self, request):
+        conferencia = Conferencia.objects.vigente()
+        if conferencia is None:
+            return Response(
+                {"detail": "No existe una edición vigente de la conferencia."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        try:
+            resultado_ia = generar_propuesta_agenda(conferencia)
+            guardado = persistir_borrador_agenda(conferencia, resultado_ia["propuesta"])
+        except (ValueError, ConflictoAgendaError) as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response(
+            {
+                "conferencia_id": conferencia.id,
+                "motor_utilizado": resultado_ia["motor_utilizado"],
+                "total_articulos_avalados": resultado_ia["total_articulos_avalados"],
+                "total_programados": resultado_ia["total_programados"],
+                "sesiones_creadas": guardado["sesiones_creadas"],
+                "presentaciones_creadas": guardado["presentaciones_creadas"],
+                "sesiones": guardado["sesiones"],
+                "propuesta": resultado_ia["propuesta"],
+            },
+            status=status.HTTP_201_CREATED,
+        )
