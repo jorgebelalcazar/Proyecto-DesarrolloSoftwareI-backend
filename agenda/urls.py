@@ -7,7 +7,13 @@ Cada historia agrega aquí su ruta, sin tocar config/urls.py:
 
 from django.urls import path
 
-from .views import SalaDetalleView, SalasView, GenerarAgendaIAView
+from .views import (
+    SalaDetalleView,
+    SalasView,
+    GenerarAgendaIAView,
+    PresentacionEditarView,
+    SesionEditarView,
+)
 
 app_name = "agenda"
 
@@ -20,4 +26,10 @@ urlpatterns = [
     
     # PATCH /agenda/generar-ia/ (HU-36) Generación IA
     path("agenda/generar-ia/", GenerarAgendaIAView.as_view(), name="agenda-generar-ia"),
+
+    # GET, PUT y PATCH /api/agenda/sesiones/{id}/   (HU-37) Edición manual de una sesión.
+    path("agenda/sesiones/<int:pk>/", SesionEditarView.as_view(), name="sesion-detalle"),
+
+    # GET, PUT y PATCH /api/agenda/presentaciones/{id}/   (HU-37) Edición manual de una presentación.
+    path("agenda/presentaciones/<int:pk>/", PresentacionEditarView.as_view(), name="presentacion-detalle"),
 ]
