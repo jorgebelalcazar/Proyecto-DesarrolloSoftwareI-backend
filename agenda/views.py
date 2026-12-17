@@ -21,6 +21,11 @@ from .models import Sala
 from .serializers import SalaSerializer
 from .services.ia_agenda_service import generar_propuesta_agenda
 from .services.agenda_builder_service import ConflictoAgendaError, persistir_borrador_agenda
+from usuarios.models import Rol
+from usuarios.permisos import RequiereRolActivo
+
+from .models import Presentacion, Sesion
+from .serializers import PresentacionEditarSerializer, SesionEditarSerializer
 
 class SalasView(generics.ListCreateAPIView):
     """
@@ -128,3 +133,38 @@ class GenerarAgendaIAView(APIView):
             },
             status=status.HTTP_201_CREATED,
         )
+
+
+
+class SesionEditarView(generics.RetrieveUpdateAPIView):
+    """
+    GET, PUT y PATCH /api/agenda/sesiones/{id}/   (HU-37.1a y HU-37.1b)
+
+    Exclusivo para el Comité Científico (rol activo COMITE). Permite consultar
+    o reasignar la sala, el día, el horario, la línea temática o el título de
+    una sesión y desplazar sus presentaciones sin choques.
+    """
+
+    serializer_class = SesionEditarSerializer
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+    queryset = Sesion.objects.select_related(
+        "conferencia", "sala", "linea_tematica"
+    ).prefetch_related("presentaciones__articulo")
+    http_method_names = ["get", "put", "patch", "head", "options"]
+
+
+class PresentacionEditarView(generics.RetrieveUpdateAPIView):
+    """
+    GET, PUT y PATCH /api/agenda/presentaciones/{id}/   (HU-37.1a y HU-37.1b)
+
+    Exclusivo para el Comité Científico (rol activo COMITE). Permite consultar
+    o reasignar la sala, el día, el horario, la sesión o el orden de una ponencia.
+    Rechaza con HTTP 400 cualquier choque de sala, ponente/coautor o franja inválida.
+    """
+
+    serializer_class = PresentacionEditarSerializer
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+    queryset = Presentacion.objects.select_related("sesion", "sala", "articulo")
+    http_method_names = ["get", "put", "patch", "head", "options"]

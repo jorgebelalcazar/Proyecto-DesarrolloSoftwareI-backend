@@ -12,6 +12,10 @@ from conferencias.models import Conferencia
 
 from .excepciones import SinEdicionVigente
 from .models import Sala
+from core.models import LineaTematica
+
+from .models import Presentacion, Sesion
+from .services.edicion_agenda_service import actualizar_presentacion, actualizar_sesion
 
 # Capacidad más alta que se acepta para una sala: evita errores de digitación
 # como 50000 en lugar de 50.
@@ -104,3 +108,74 @@ class SalaSerializer(serializers.ModelSerializer):
                 return super().save(**kwargs)
         except IntegrityError:
             raise serializers.ValidationError({"nombre": [NOMBRE_REPETIDO]})
+
+
+class PresentacionResumenAgendaSerializer(serializers.ModelSerializer):
+    """Resumen de una presentación dentro de la respuesta de su sesión."""
+
+    articulo_titulo = serializers.CharField(source="articulo.titulo", read_only=True)
+
+    class Meta:
+        model = Presentacion
+        fields = [
+            "id", "articulo", "articulo_titulo", "sala",
+            "fecha", "hora_inicio", "hora_fin", "orden", "estado",
+        ]
+
+
+class PresentacionEditarSerializer(serializers.ModelSerializer):
+    """
+    Reasignación manual de sala, día, horario, sesión u orden de una presentación (HU-37.1a).
+
+    El artículo asociado y el estado no se modifican desde este endpoint.
+    La detección de choques corre dentro de actualizar_presentacion().
+    """
+
+    articulo_titulo = serializers.CharField(source="articulo.titulo", read_only=True)
+    sala_nombre = serializers.CharField(source="sala.nombre", read_only=True)
+    sesion = serializers.PrimaryKeyRelatedField(queryset=Sesion.objects.all(), required=False)
+    hora_fin = serializers.TimeField(required=False)
+    orden = serializers.IntegerField(min_value=1, required=False)
+
+    class Meta:
+        model = Presentacion
+        fields = [
+            "id", "sesion", "articulo", "articulo_titulo",
+            "sala", "sala_nombre", "fecha", "hora_inicio", "hora_fin",
+            "orden", "estado",
+        ]
+        read_only_fields = ["id", "articulo", "articulo_titulo", "sala_nombre", "estado"]
+        # Desactiva el validador UNIQUE automático de DRF para que todo choque
+        # pase por el detector transaccional con un mensaje claro y uniforme.
+        validators = []
+
+    def update(self, instance, validated_data):
+        return actualizar_presentacion(instance.pk, validated_data)
+
+
+class SesionEditarSerializer(serializers.ModelSerializer):
+    """
+    Reasignación manual de sala, día, horario, línea temática o título de una sesión (HU-37.1a).
+
+    Mover la sesión mueve y valida todas sus presentaciones en la misma transacción.
+    """
+
+    sala_nombre = serializers.CharField(source="sala.nombre", read_only=True)
+    linea_tematica = serializers.PrimaryKeyRelatedField(
+        queryset=LineaTematica.objects.all(), required=False
+    )
+    titulo = serializers.CharField(required=False, allow_blank=False, max_length=200)
+    hora_fin = serializers.TimeField(required=False)
+    presentaciones = PresentacionResumenAgendaSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Sesion
+        fields = [
+            "id", "conferencia", "linea_tematica", "sala", "sala_nombre",
+            "titulo", "fecha", "hora_inicio", "hora_fin", "estado", "presentaciones",
+        ]
+        read_only_fields = ["id", "conferencia", "sala_nombre", "estado", "presentaciones"]
+        validators = []
+
+    def update(self, instance, validated_data):
+        return actualizar_sesion(instance.pk, validated_data)

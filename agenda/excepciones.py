@@ -19,3 +19,17 @@ class SinEdicionVigente(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "No hay una edición de la conferencia vigente. Configúrela antes de crear salas."
     default_code = "sin_edicion_vigente"
+
+
+class ConflictoAgenda(APIException):
+    """
+    La reasignación solicitada genera un choque o un horario inválido. Responde 400 (HU-37).
+
+    Casos: sala y bloque ocupados, mismo autor o coautor en salas paralelas,
+    fecha fuera de los días hábiles del evento, horario fuera de la jornada o
+    que invade el almuerzo, o sala/sesión perteneciente a otra edición.
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "La reasignación genera un conflicto en la agenda."
+    default_code = "conflicto_agenda"
