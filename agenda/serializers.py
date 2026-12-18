@@ -6,6 +6,7 @@ Serializadores de la agenda del evento.
   - PresentacionEditarSerializer y SesionEditarSerializer: edición manual (HU-37).
   - PublicarAgendaSerializer: confirmación al publicar la agenda (HU-38).
   - AgendaSesionSerializer: sesiones de la agenda general (HU-39).
+  - PresentacionFichaSerializer: ficha pública de una ponencia (HU-40).
 """
 
 from django.core.validators import URLValidator
@@ -315,3 +316,68 @@ class AgendaSesionSerializer(serializers.ModelSerializer):
 
     def get_linea_tematica(self, sesion):
         return {"id": sesion.linea_tematica_id, "nombre": sesion.linea_tematica.nombre}
+
+
+# ---------------------------------------------------------------------------
+# HU-40: ficha pública de una ponencia
+# ---------------------------------------------------------------------------
+class PresentacionFichaSerializer(serializers.ModelSerializer):
+    """
+    Ficha pública de una ponencia (HU-40, criterio 1).
+
+    Muestra lo que necesita el asistente: título, resumen, palabras clave,
+    autores con su afiliación, línea temática, día, horario, sala (con su
+    enlace virtual, si lo tiene) y sesión.
+
+    No expone nada del arbitraje: ni jurados, ni comentarios, ni
+    calificaciones, ni correos, ni el PDF. Por eso los campos se listan uno a
+    uno: un campo nuevo del modelo nunca aparece aquí por accidente.
+    """
+
+    titulo = serializers.CharField(source="articulo.titulo", read_only=True)
+    resumen = serializers.CharField(source="articulo.resumen", read_only=True)
+    palabras_clave = serializers.SerializerMethodField()
+    linea_tematica = serializers.SerializerMethodField()
+    autores = serializers.SerializerMethodField()
+    dia_semana = serializers.SerializerMethodField()
+    hora_inicio = hora_hh_mm()
+    hora_fin = hora_hh_mm()
+    sala = serializers.SerializerMethodField()
+    sesion = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Presentacion
+        fields = [
+            "id", "articulo_id", "titulo", "resumen", "palabras_clave", "linea_tematica",
+            "autores", "fecha", "dia_semana", "hora_inicio", "hora_fin", "sala", "sesion", "estado",
+        ]
+
+    def get_palabras_clave(self, presentacion):
+        """"IA, redes" -> ["IA", "redes"], para mostrarlas como chips."""
+        return [palabra.strip() for palabra in presentacion.articulo.palabras_clave.split(",") if palabra.strip()]
+
+    def get_linea_tematica(self, presentacion):
+        linea = presentacion.articulo.linea_tematica
+        return {"id": linea.id, "nombre": linea.nombre}
+
+    def get_autores(self, presentacion):
+        """Autor responsable primero y luego los coautores en su orden de firma, con su afiliación."""
+        articulo = presentacion.articulo
+        responsable = articulo.autor_responsable
+        autores = [{
+            "nombre": f"{responsable.nombres} {responsable.apellidos}",
+            "afiliacion": responsable.afiliacion,
+        }]
+        for coautor in sorted(articulo.coautores.all(), key=lambda c: c.orden):
+            autores.append({"nombre": coautor.nombre_completo, "afiliacion": coautor.afiliacion})
+        return autores
+
+    def get_dia_semana(self, presentacion):
+        return DIAS_SEMANA[presentacion.fecha.weekday()]
+
+    def get_sala(self, presentacion):
+        sala = presentacion.sala
+        return {"id": sala.id, "nombre": sala.nombre, "enlace_virtual": sala.enlace_virtual}
+
+    def get_sesion(self, presentacion):
+        return {"id": presentacion.sesion_id, "titulo": presentacion.sesion.titulo}
