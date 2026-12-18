@@ -246,6 +246,13 @@ SUPABASE_URL = os.getenv("SUPABASE_URL", "")
 SUPABASE_SERVICE_ROLE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "")
 SUPABASE_STORAGE_BUCKET = os.getenv("SUPABASE_STORAGE_BUCKET", "articulos")
 
+# IA de la agenda (HU-36). La clave solo va en el .env del servidor, nunca en
+# el repositorio ni en el front-end. Sin clave, la agenda se arma con el
+# algoritmo determinístico de respaldo.
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+IA_AGENDA_TIMEOUT = int(os.getenv("IA_AGENDA_TIMEOUT", "20"))
+
 
 # ---------------------------------------------------------------------------
 # Correo electrónico (HU-06.2)
