@@ -4,6 +4,7 @@ Serializadores de la agenda del evento.
   - SalaSerializer: datos de una sala y sus validaciones (HU-35).
   - SesionPropuestaSerializer: sesiones del borrador generado (HU-36).
   - PresentacionEditarSerializer y SesionEditarSerializer: edición manual (HU-37).
+  - PublicarAgendaSerializer: confirmación al publicar la agenda (HU-38).
 """
 
 from django.core.validators import URLValidator
@@ -234,3 +235,18 @@ class SesionPropuestaSerializer(serializers.ModelSerializer):
             "linea_tematica_id", "linea_tematica", "hora_inicio", "hora_fin",
             "estado", "presentaciones",
         ]
+
+
+# ---------------------------------------------------------------------------
+# HU-38: publicar la agenda
+# ---------------------------------------------------------------------------
+class PublicarAgendaSerializer(serializers.Serializer):
+    """
+    Cuerpo de PATCH /api/agenda/publicar/ (HU-38).
+
+      - confirmar_sin_horario: opcional (false por defecto). Se envía true
+        para publicar aunque haya artículos con aval sin horario, después de
+        que el comité vio la lista en el aviso.
+    """
+
+    confirmar_sin_horario = serializers.BooleanField(default=False)

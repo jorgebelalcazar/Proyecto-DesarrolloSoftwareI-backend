@@ -6,6 +6,7 @@ Vistas (endpoints) de la agenda del evento.
   POST /api/agenda/generar-ia/               -> propuesta de agenda en borrador (HU-36, Admin o Comité).
   GET, PUT y PATCH /api/agenda/sesiones/{id}/       -> editar una sesión (HU-37, Comité).
   GET, PUT y PATCH /api/agenda/presentaciones/{id}/ -> editar una ponencia (HU-37, Comité).
+  GET y PATCH /api/agenda/publicar/          -> revisar y publicar la agenda (HU-38, Comité).
 
 No hay DELETE: en la agenda (HU-36 y HU-37) las presentaciones quedan
 asignadas a una sala; borrarla las dejaría sin lugar.
@@ -21,16 +22,18 @@ from conferencias.models import Conferencia
 from usuarios.models import Rol
 from usuarios.permisos import IsAdminOrComitePermission, RequiereRolActivo
 
-from .excepciones import AgendaNoGenerable, SinEdicionVigente
+from .excepciones import AgendaNoGenerable, AgendaNoPublicable, SinEdicionVigente
 from .models import Presentacion, Sala, Sesion
 from .serializers import (
     PresentacionEditarSerializer,
+    PublicarAgendaSerializer,
     SalaSerializer,
     SesionEditarSerializer,
     SesionPropuestaSerializer,
 )
 from .services.agenda_builder_service import ConflictoAgendaError, persistir_borrador_agenda
 from .services.ia_agenda_service import generar_propuesta_agenda
+from .services.publicacion_agenda_service import publicar_agenda, resumen_publicacion
 
 class SalasView(generics.ListCreateAPIView):
     """
@@ -198,3 +201,56 @@ class PresentacionEditarView(generics.RetrieveUpdateAPIView):
     roles_permitidos = [Rol.Nombre.COMITE]
     queryset = Presentacion.objects.select_related("sesion", "sala", "articulo")
     http_method_names = ["get", "put", "patch", "head", "options"]
+
+
+class PublicarAgendaView(APIView):
+    """
+    GET y PATCH /api/agenda/publicar/   (HU-38.1a)
+
+    GET: revisión antes de publicar (para el diálogo de confirmación):
+      {"conferencia_id": 3, "agenda_publicada": false, "sesiones": 4,
+       "presentaciones": 12, "articulos_con_aval": 13,
+       "sin_horario": [{"articulo_id": 9, "titulo": "..."}],
+       "sin_aval_en_agenda": [], "puede_publicar": true}
+
+    PATCH: publica la agenda de la edición vigente. Cuerpo opcional:
+      {"confirmar_sin_horario": true}   (si hay artículos con aval sin horario)
+
+    Requiere:
+      - Token JWT en el encabezado Authorization.
+      - Rol activo COMITE (exclusivo del Comité Científico).
+
+    Respuestas:
+      - 200 OK:          GET, el resumen; PATCH, el resumen ya publicado.
+      - 400 Bad Request: no hay edición vigente, la agenda ya está publicada,
+                         no hay sesiones, hay artículos sin aval en la agenda,
+                         o hay artículos sin horario sin confirmar (trae "sin_horario").
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def conferencia_vigente(self):
+        conferencia = Conferencia.objects.vigente()
+        if conferencia is None:
+            raise SinEdicionVigente("No hay una edición de la conferencia vigente.")
+        return conferencia
+
+    def get(self, request):
+        return Response(resumen_publicacion(self.conferencia_vigente()))
+
+    def patch(self, request):
+        datos = PublicarAgendaSerializer(data=request.data)
+        datos.is_valid(raise_exception=True)
+        try:
+            resumen = publicar_agenda(
+                self.conferencia_vigente(),
+                confirmar_sin_horario=datos.validated_data["confirmar_sin_horario"],
+            )
+        except AgendaNoPublicable as error:
+            return Response(
+                {"detail": error.mensaje, **error.datos}, status=status.HTTP_400_BAD_REQUEST
+            )
+        return Response({"detail": "La agenda quedó publicada.", **resumen})
