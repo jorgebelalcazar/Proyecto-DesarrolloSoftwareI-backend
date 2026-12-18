@@ -6,6 +6,11 @@ la conferencia (select_for_update), para que dos miembros del Comité que
 editen la agenda al mismo tiempo no puedan crear traslapes de sala ni dejar
 al mismo autor o coautor en salas paralelas.
 
+Regla de consistencia: una ponencia SIEMPRE queda dentro de su sesión (misma
+sala, mismo día y dentro del bloque de la sesión). Al mover una ponencia, el
+servidor elige su sesión de destino (ver sesion_destino): así la agenda
+pública (HU-39) nunca muestra una ponencia bajo una sala u hora equivocada.
+
 Reutiliza:
 - dias_de_la_agenda y franjas_de_la_jornada (conferencias/jornada.py) para
   validar días hábiles (lunes a viernes) y franjas sin invadir el almuerzo.
@@ -16,6 +21,8 @@ Reutiliza:
 from datetime import date, datetime, timedelta
 
 from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.utils import timezone
 
 from agenda.excepciones import ConflictoAgenda
 from agenda.models import Presentacion, Sesion
@@ -50,6 +57,20 @@ def validar_dia_agenda(conferencia, fecha):
             "La fecha debe ser un día hábil (lunes a viernes) entre el "
             f"{conferencia.fecha_inicio_evento:%d/%m/%Y} y el "
             f"{conferencia.fecha_fin_evento:%d/%m/%Y}."
+        )
+
+
+def validar_bloque_futuro(fecha, hora_inicio):
+    """
+    No se reprograma en un bloque que ya empezó (HU-37.2b, también en el servidor).
+
+    Durante la conferencia, mover una ponencia a una hora que ya pasó dejaría
+    la agenda mintiendo sobre lo que ocurrió.
+    """
+    inicio = timezone.make_aware(datetime.combine(fecha, hora_inicio))
+    if inicio <= timezone.now():
+        raise ConflictoAgenda(
+            f"El bloque del {fecha:%d/%m/%Y} a las {hora_inicio:%H:%M} ya empezó: elija uno futuro."
         )
 
 
@@ -109,14 +130,12 @@ def validar_sin_choque_presentacion(
     )
 
     for otra in traslapadas:
-
         if otra.sala_id == sala.id:
             raise ConflictoAgenda(
                 f"Choque de sala: {sala.nombre} ya tiene el artículo #{otra.articulo_id} "
                 f"el {fecha:%d/%m/%Y} de {otra.hora_inicio:%H:%M} a {otra.hora_fin:%H:%M}."
             )
 
- 
         correos_comunes = sorted(correos_articulo & correos_en_conflicto(otra.articulo))
         if correos_comunes:
             raise ConflictoAgenda(
@@ -144,35 +163,90 @@ def validar_sin_choque_sesion(conferencia, sala, fecha, hora_inicio, hora_fin, e
             f"Choque de sesión: {sala.nombre} ya tiene otra sesión programada el "
             f"{fecha:%d/%m/%Y} de {otra.hora_inicio:%H:%M} a {otra.hora_fin:%H:%M}."
         )
+def sesion_destino(presentacion, conferencia, sala, fecha, hora_inicio, hora_fin):
+    """
+    Sesión en la que queda la ponencia después de moverla.
+
+      1. Si una sesión de esa sala y ese día ya cubre el horario, va a esa
+         (también su sesión actual, si se movió dentro de ella).
+      2. Si una sesión de la misma línea temática termina justo cuando empieza
+         la ponencia, o empieza justo cuando termina, la sesión se amplía.
+      3. Si no, se crea una sesión nueva con la línea temática del artículo y
+         el mismo estado de la ponencia (BORRADOR o PUBLICADA).
+
+    En el caso 2 la sesión no se cruza con otra: el horario de la ponencia no
+    estaba cubierto por ninguna sesión (si lo estuviera, sería el caso 1).
+    """
+    en_sala = Sesion.objects.filter(conferencia=conferencia, sala=sala, fecha=fecha)
+
+    cubre = en_sala.filter(hora_inicio__lte=hora_inicio, hora_fin__gte=hora_fin).first()
+    if cubre is not None:
+        return cubre
+
+    linea = presentacion.articulo.linea_tematica
+    contigua = (
+        en_sala.filter(linea_tematica=linea)
+        .filter(Q(hora_fin=hora_inicio) | Q(hora_inicio=hora_fin))
+        .first()
+    )
+    if contigua is not None:
+        contigua.hora_inicio = min(contigua.hora_inicio, hora_inicio)
+        contigua.hora_fin = max(contigua.hora_fin, hora_fin)
+        contigua.save(update_fields=["hora_inicio", "hora_fin"])
+        return contigua
+
+    return Sesion.objects.create(
+        conferencia=conferencia,
+        sala=sala,
+        linea_tematica=linea,
+        titulo=f"Sesión: {linea.nombre}",
+        fecha=fecha,
+        hora_inicio=hora_inicio,
+        hora_fin=hora_fin,
+        estado=presentacion.estado,
+    )
+
+
+def ordenar_o_borrar_sesion(sesion):
+    """
+    Numera las ponencias de la sesión por hora (orden 1, 2, 3...).
+
+    Si la sesión quedó sin ponencias (se movió la última), se borra: una
+    sesión vacía solo ocuparía la sala sin mostrar nada en la agenda.
+    """
+    ponencias = list(sesion.presentaciones.order_by("hora_inicio"))
+    if not ponencias:
+        sesion.delete()
+        return
+    for orden, ponencia in enumerate(ponencias, start=1):
+        if ponencia.orden != orden:
+            ponencia.orden = orden
+            ponencia.save(update_fields=["orden"])
 
 
 def actualizar_presentacion(presentacion_id, datos):
     """
-    Reasigna sala, fecha, horario, sesión u orden de una presentación (HU-37.1a y HU-37.1b).
+    Reasigna la sala, la fecha o el horario de una presentación (HU-37.1a y HU-37.1b).
 
     Si se envía hora_inicio sin hora_fin, calcula hora_fin sumando la duración
-    configurada en la conferencia. Conserva el estado actual (BORRADOR o PUBLICADA).
+    configurada en la conferencia. La sesión y el orden los decide el servidor
+    (ver sesion_destino y ordenar_o_borrar_sesion). Conserva el estado actual
+    (BORRADOR o PUBLICADA).
     """
     with transaction.atomic():
-
         base = Presentacion.objects.select_related("sesion__conferencia").get(pk=presentacion_id)
         conferencia = Conferencia.objects.select_for_update().get(pk=base.sesion.conferencia_id)
         presentacion = (
-            Presentacion.objects.select_related("sesion", "sala", "articulo__autor_responsable")
+            Presentacion.objects.select_related(
+                "sesion", "sala", "articulo__autor_responsable", "articulo__linea_tematica",
+            )
             .prefetch_related("articulo__coautores")
             .get(pk=presentacion_id)
         )
 
-        nueva_sesion = datos.get("sesion", presentacion.sesion)
-        if nueva_sesion.conferencia_id != conferencia.id:
-            raise ConflictoAgenda(
-                "La sesión seleccionada no pertenece a esta edición de la conferencia."
-            )
-
         nueva_sala = datos.get("sala", presentacion.sala)
         nueva_fecha = datos.get("fecha", presentacion.fecha)
         nueva_hora_inicio = datos.get("hora_inicio", presentacion.hora_inicio)
-        nuevo_orden = datos.get("orden", presentacion.orden)
 
         if "hora_fin" in datos:
             nueva_hora_fin = datos["hora_fin"]
@@ -186,6 +260,11 @@ def actualizar_presentacion(presentacion_id, datos):
         validar_sala_de_conferencia(nueva_sala, conferencia)
         validar_dia_agenda(conferencia, nueva_fecha)
         validar_franja_presentacion(conferencia, nueva_hora_inicio, nueva_hora_fin)
+        se_mueve = (nueva_sala.id, nueva_fecha, nueva_hora_inicio) != (
+            presentacion.sala_id, presentacion.fecha, presentacion.hora_inicio,
+        )
+        if se_mueve:
+            validar_bloque_futuro(nueva_fecha, nueva_hora_inicio)
         validar_sin_choque_presentacion(
             conferencia=conferencia,
             articulo=presentacion.articulo,
@@ -196,19 +275,24 @@ def actualizar_presentacion(presentacion_id, datos):
             excluir_ids=[presentacion.id],
         )
 
-        presentacion.sesion = nueva_sesion
+        sesion_origen = presentacion.sesion
+        presentacion.sesion = sesion_destino(
+            presentacion, conferencia, nueva_sala, nueva_fecha, nueva_hora_inicio, nueva_hora_fin,
+        )
         presentacion.sala = nueva_sala
         presentacion.fecha = nueva_fecha
         presentacion.hora_inicio = nueva_hora_inicio
         presentacion.hora_fin = nueva_hora_fin
-        presentacion.orden = nuevo_orden
         try:
-            presentacion.save(
-                update_fields=["sesion", "sala", "fecha", "hora_inicio", "hora_fin", "orden"]
-            )
+            presentacion.save(update_fields=["sesion", "sala", "fecha", "hora_inicio", "hora_fin"])
         except IntegrityError:
             raise ConflictoAgenda("Choque de sala: ese espacio ya está ocupado en ese horario.")
 
+        ordenar_o_borrar_sesion(presentacion.sesion)
+        if sesion_origen.pk != presentacion.sesion_id:
+            ordenar_o_borrar_sesion(sesion_origen)
+
+        presentacion.refresh_from_db(fields=["orden"])
         return presentacion
 
 
@@ -222,11 +306,9 @@ def actualizar_sesion(sesion_id, datos):
     Si falla una sola validación, la transacción revierte todo.
     """
     with transaction.atomic():
-
         base = Sesion.objects.select_related("conferencia").get(pk=sesion_id)
         conferencia = Conferencia.objects.select_for_update().get(pk=base.conferencia_id)
         sesion = Sesion.objects.select_related("sala", "linea_tematica").get(pk=sesion_id)
-
 
         nueva_sala = datos.get("sala", sesion.sala)
         nueva_fecha = datos.get("fecha", sesion.fecha)
@@ -244,10 +326,14 @@ def actualizar_sesion(sesion_id, datos):
 
         delta = _a_datetime(nueva_hora_inicio) - _a_datetime(sesion.hora_inicio)
 
-
         validar_sala_de_conferencia(nueva_sala, conferencia)
         validar_dia_agenda(conferencia, nueva_fecha)
         validar_bloque_sesion(conferencia, nueva_hora_inicio, nueva_hora_fin)
+        se_mueve = (nueva_sala.id, nueva_fecha, nueva_hora_inicio) != (
+            sesion.sala_id, sesion.fecha, sesion.hora_inicio,
+        )
+        if se_mueve:
+            validar_bloque_futuro(nueva_fecha, nueva_hora_inicio)
         validar_sin_choque_sesion(
             conferencia=conferencia,
             sala=nueva_sala,
@@ -283,7 +369,8 @@ def actualizar_sesion(sesion_id, datos):
             )
             plan.append((presentacion, p_inicio, p_fin))
 
-       
+        # Se guardan en un orden que no pisa a las vecinas de la misma sesión:
+        # si la sesión avanza, primero la última; si retrocede, primero la primera.
         plan.sort(key=lambda item: item[0].hora_inicio, reverse=(delta > timedelta(0)))
 
         try:

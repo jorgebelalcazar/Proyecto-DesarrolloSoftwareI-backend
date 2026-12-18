@@ -125,17 +125,23 @@ class PresentacionResumenAgendaSerializer(serializers.ModelSerializer):
 
 class PresentacionEditarSerializer(serializers.ModelSerializer):
     """
-    Reasignación manual de sala, día, horario, sesión u orden de una presentación (HU-37.1a).
+    Reasignación manual de sala, día u horario de una presentación (HU-37.1a).
 
-    El artículo asociado y el estado no se modifican desde este endpoint.
-    La detección de choques corre dentro de actualizar_presentacion().
+    Entrada (PUT con todo, o PATCH con lo que cambia):
+      - sala:        id de una sala de la misma edición.
+      - fecha:       día de lunes a viernes del evento, "2027-05-17".
+      - hora_inicio: inicio de una franja de la jornada, "08:20".
+      - hora_fin:    opcional; si no llega, se suma la duración configurada.
+
+    De solo lectura: la sesión y el orden los decide el servidor, para que la
+    ponencia siempre quede dentro de su sesión (ver sesion_destino); el
+    artículo y el estado no se modifican desde aquí. La detección de choques
+    corre dentro de actualizar_presentacion().
     """
 
     articulo_titulo = serializers.CharField(source="articulo.titulo", read_only=True)
     sala_nombre = serializers.CharField(source="sala.nombre", read_only=True)
-    sesion = serializers.PrimaryKeyRelatedField(queryset=Sesion.objects.all(), required=False)
     hora_fin = serializers.TimeField(required=False)
-    orden = serializers.IntegerField(min_value=1, required=False)
 
     class Meta:
         model = Presentacion
@@ -144,14 +150,13 @@ class PresentacionEditarSerializer(serializers.ModelSerializer):
             "sala", "sala_nombre", "fecha", "hora_inicio", "hora_fin",
             "orden", "estado",
         ]
-        read_only_fields = ["id", "articulo", "articulo_titulo", "sala_nombre", "estado"]
+        read_only_fields = ["id", "sesion", "articulo", "articulo_titulo", "sala_nombre", "orden", "estado"]
         # Desactiva el validador UNIQUE automático de DRF para que todo choque
         # pase por el detector transaccional con un mensaje claro y uniforme.
         validators = []
 
     def update(self, instance, validated_data):
         return actualizar_presentacion(instance.pk, validated_data)
-
 
 class SesionEditarSerializer(serializers.ModelSerializer):
     """
