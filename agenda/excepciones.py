@@ -45,3 +45,22 @@ class AgendaNoGenerable(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "No se puede generar la propuesta de agenda."
     default_code = "agenda_no_generable"
+
+
+class AgendaNoPublicable(Exception):
+    """
+    No se puede publicar la agenda (HU-38). La vista responde 400.
+
+    Casos: no hay sesiones programadas, la agenda ya está publicada, quedan en
+    la agenda artículos que perdieron el aval, o hay artículos con aval sin
+    horario y el comité no confirmó que publica de todos modos.
+
+    No hereda de APIException a propósito: con un dict como detalle, DRF
+    convertiría los números (articulo_id) en texto. La vista arma la
+    respuesta: {"detail": mensaje, **datos}.
+    """
+
+    def __init__(self, mensaje, **datos):
+        super().__init__(mensaje)
+        self.mensaje = mensaje
+        self.datos = datos
