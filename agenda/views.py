@@ -7,6 +7,7 @@ Vistas (endpoints) de la agenda del evento.
   GET, PUT y PATCH /api/agenda/sesiones/{id}/       -> editar una sesión (HU-37, Comité).
   GET, PUT y PATCH /api/agenda/presentaciones/{id}/ -> editar una ponencia (HU-37, Comité).
   GET y PATCH /api/agenda/publicar/          -> revisar y publicar la agenda (HU-38, Comité).
+  GET /api/agenda/                           -> agenda general con filtros (HU-39, cualquier usuario).
 
 No hay DELETE: en la agenda (HU-36 y HU-37) las presentaciones quedan
 asignadas a una sala; borrarla las dejaría sin lugar.
@@ -14,17 +15,22 @@ asignadas a una sala; borrarla las dejaría sin lugar.
 
 from django.db.models import Prefetch
 from rest_framework import generics, status
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from conferencias.jornada import dias_de_la_agenda
 from conferencias.models import Conferencia
+from core.models import LineaTematica
 from usuarios.models import Rol
-from usuarios.permisos import IsAdminOrComitePermission, RequiereRolActivo
+from usuarios.permisos import IsAdminOrComitePermission, RequiereRolActivo, obtener_rol_activo
 
 from .excepciones import AgendaNoGenerable, AgendaNoPublicable, SinEdicionVigente
+from .filters import AgendaFilter
 from .models import Presentacion, Sala, Sesion
 from .serializers import (
+    DIAS_SEMANA,
+    AgendaSesionSerializer,
     PresentacionEditarSerializer,
     PublicarAgendaSerializer,
     SalaSerializer,
@@ -254,3 +260,84 @@ class PublicarAgendaView(APIView):
                 {"detail": error.mensaje, **error.datos}, status=status.HTTP_400_BAD_REQUEST
             )
         return Response({"detail": "La agenda quedó publicada.", **resumen})
+
+
+class AgendaGeneralView(APIView):
+    """
+    GET /api/agenda/   (HU-39.1a)
+
+    Agenda general de la edición vigente, de lunes a viernes, con filtros
+    combinables (ver AgendaFilter):
+
+        /api/agenda/?dia=2027-05-17&sala=3&linea_tematica=1
+
+    Quién la ve:
+      - Agenda publicada (HU-38): cualquier usuario con sesión iniciada.
+      - Agenda en borrador: solo el Comité o el Administrador (rol activo),
+        para revisarla antes de publicar. Los demás reciben 404 (CP-35).
+
+    Respuesta 200:
+      {"conferencia": {"id": 3, "nombre": "Nexo 2027"},
+       "agenda_publicada": true,
+       "dias": [{"fecha": "2027-05-17", "dia_semana": "Lunes"}, ...],
+       "salas": [{"id": 1, "nombre": "Sala 1"}, ...],
+       "lineas_tematicas": [{"id": 1, "nombre": "..."}, ...],
+       "total_presentaciones": 12,
+       "sesiones": [{"id", "titulo", "fecha", "dia_semana", "sala",
+                     "linea_tematica", "hora_inicio", "hora_fin", "estado",
+                     "presentaciones": [{"id", "articulo_id", "titulo",
+                                         "autores", "hora_inicio", "hora_fin", "orden"}]}]}
+    "dias", "salas" y "lineas_tematicas" no dependen de los filtros: son las
+    pestañas y las opciones de los selectores.
+
+    Rendimiento (criterio 2, <= 1.5 s): un número fijo de consultas, sin
+    importar cuántas sesiones haya (select_related y prefetch_related).
+
+    Respuestas:
+      - 200 OK:           la agenda.
+      - 400 Bad Request:  un filtro con un valor que no existe.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    X-Rol-Activo con un rol que el usuario no tiene.
+      - 404 Not Found:    no hay edición vigente, o la agenda aún no se publica.
+
+    Usa los permisos por defecto del proyecto (settings.py): usuario
+    autenticado y validación del encabezado X-Rol-Activo (HU-04).
+    """
+
+    def get(self, request):
+        conferencia = Conferencia.objects.vigente()
+        if conferencia is None:
+            raise NotFound("No hay una edición de la conferencia vigente.")
+
+        puede_ver_borrador = obtener_rol_activo(request) in (Rol.Nombre.COMITE, Rol.Nombre.ADMIN)
+        if not conferencia.agenda_publicada and not puede_ver_borrador:
+            raise NotFound("La agenda de la conferencia aún no ha sido publicada.")
+
+        sesiones = (
+            Sesion.objects.filter(conferencia=conferencia)
+            .select_related("sala", "linea_tematica")
+            .prefetch_related(Prefetch(
+                "presentaciones",
+                queryset=Presentacion.objects.select_related("articulo__autor_responsable")
+                .prefetch_related("articulo__coautores")
+                .order_by("orden", "hora_inicio"),
+            ))
+            .order_by("fecha", "hora_inicio", "sala__nombre")
+        )
+        filtro = AgendaFilter(request.query_params, queryset=sesiones)
+        if not filtro.is_valid():
+            raise ValidationError(filtro.errors)
+
+        datos_sesiones = AgendaSesionSerializer(filtro.qs, many=True).data
+        return Response({
+            "conferencia": {"id": conferencia.id, "nombre": conferencia.nombre},
+            "agenda_publicada": conferencia.agenda_publicada,
+            "dias": [
+                {"fecha": dia, "dia_semana": DIAS_SEMANA[dia.weekday()]}
+                for dia in dias_de_la_agenda(conferencia)
+            ],
+            "salas": list(conferencia.salas.order_by("nombre").values("id", "nombre")),
+            "lineas_tematicas": list(LineaTematica.objects.order_by("id").values("id", "nombre")),
+            "total_presentaciones": sum(len(sesion["presentaciones"]) for sesion in datos_sesiones),
+            "sesiones": datos_sesiones,
+        })
