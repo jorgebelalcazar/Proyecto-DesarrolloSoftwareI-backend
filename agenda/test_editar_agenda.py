@@ -8,23 +8,29 @@ Endpoints:
 Cubren:
 - Permisos: 401 sin token, 403 a AUTOR y ADMIN, 403 con X-Rol-Activo: AUTOR
   en usuario multi-rol, y 200 con rol activo COMITE.
-- Edición exitosa con PATCH y PUT (recalculando hora_fin si se omite, y
-  actualizando orden/titulo sin alterar estado ni articulo).
+- Edición exitosa con PATCH y PUT (recalculando hora_fin si se omite, sin
+  alterar estado, articulo ni orden, que son de solo lectura).
+- Consistencia: la ponencia siempre queda dentro de su sesión (pasa a la
+  sesión que cubre el horario, amplía una contigua o crea una nueva) y una
+  sesión que queda vacía se elimina.
 - Movimiento de una sesión completa desplazando sus presentaciones sin choques
   temporales (tanto hacia adelante como hacia atrás).
 - Detección de choques (HTTP 400): misma sala/bloque, traslape parcial,
   mismo autor responsable en salas paralelas, coautor en salas paralelas sin
   importar mayúsculas, y colisión al mover una sesión (sin dejar cambios parciales).
-- Validación de reglas de jornada: fin de semana, almuerzo, sala o sesión de
-  otra edición, orden inválido y encoger sesión dejando presentaciones afuera.
+- Validación de reglas de jornada: fin de semana, almuerzo, franja
+  inexistente, sala de otra edición, bloque que ya empezó y encoger sesión
+  dejando presentaciones afuera.
 - Restricciones HTTP y de base de datos: 405 en DELETE, 404 inexistente e
   IntegrityError directo en la tabla presentacion.
 """
 
-from datetime import time, timedelta
+from datetime import datetime, time, timedelta
+from unittest.mock import patch
 
 from django.db import IntegrityError, transaction
 from django.urls import reverse
+from django.utils import timezone
 from rest_framework import status
 from rest_framework.test import APITestCase
 
@@ -136,8 +142,6 @@ class EditarAgendaTests(APITestCase):
 
     def url_presentacion(self, presentacion_id):
         return reverse("agenda:presentacion-detalle", args=[presentacion_id])
-
-    
     def test_autor_y_admin_reciben_403_y_sin_token_401(self):
         self.client.force_authenticate(user=None)
         self.assertEqual(
@@ -184,7 +188,6 @@ class EditarAgendaTests(APITestCase):
         self.assertEqual(denegada.status_code, status.HTTP_403_FORBIDDEN)
         self.assertEqual(permitida.status_code, status.HTTP_200_OK)
 
-    
     def test_comite_edita_presentacion_con_patch_y_put(self):
         parcial = self.client.patch(
             self.url_presentacion(self.p2.id),
@@ -201,7 +204,7 @@ class EditarAgendaTests(APITestCase):
                 "fecha": self.dia_2.isoformat(),
                 "hora_inicio": self.franjas[3][0].strftime("%H:%M"),
                 "hora_fin": self.franjas[3][1].strftime("%H:%M"),
-                "orden": 3,
+                "orden": 3,                               # read-only: lo decide el servidor
                 "estado": Presentacion.Estado.PUBLICADA,  # read-only: debe ignorarse
                 "articulo": self.art_3.id,                # read-only: debe ignorarse
             },
@@ -224,7 +227,7 @@ class EditarAgendaTests(APITestCase):
                 self.dia_2,
                 self.franjas[3][0],
                 self.franjas[3][1],
-                3,
+                1,  # es la única ponencia de su nueva sesión
                 Presentacion.Estado.BORRADOR,
                 self.art_2.id,
             ),
@@ -345,13 +348,13 @@ class EditarAgendaTests(APITestCase):
         self.sesion_1.refresh_from_db()
         self.assertEqual(self.sesion_1.fecha, self.dia_1)
 
-    def test_dia_invalido_almuerzo_orden_y_sala_de_otra_edicion_devuelven_400(self):
+    def test_dia_invalido_almuerzo_franja_y_sala_de_otra_edicion_devuelven_400(self):
         sabado = self.dia_1 + timedelta(days=(5 - self.dia_1.weekday()))
         casos = [
             ("fin_de_semana", {"fecha": sabado.isoformat()}),
             ("almuerzo", {"hora_inicio": "12:00", "hora_fin": "12:20"}),
             ("sala_otra_edicion", {"sala": self.sala_pasada.id}),
-            ("orden_cero", {"orden": 0}),
+            ("franja_inexistente", {"hora_inicio": "08:10", "hora_fin": "08:30"}),
         ]
         for nombre, payload in casos:
             with self.subTest(caso=nombre):
@@ -371,7 +374,97 @@ class EditarAgendaTests(APITestCase):
         )
         self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertIn("no caben", str(respuesta.data["detail"]))
+    # ----------------------------------- La ponencia queda dentro de su sesión
+    def presentacion_dentro_de_su_sesion(self, presentacion):
+        """La ponencia comparte sala y día con su sesión y cae dentro de su bloque."""
+        presentacion.refresh_from_db()
+        sesion = presentacion.sesion
+        return (
+            presentacion.sala_id == sesion.sala_id
+            and presentacion.fecha == sesion.fecha
+            and sesion.hora_inicio <= presentacion.hora_inicio
+            and presentacion.hora_fin <= sesion.hora_fin
+        )
 
+    def mover(self, presentacion, sala, fecha, franja):
+        """Atajo: PATCH de la presentación a la sala, el día y la franja indicados."""
+        return self.client.patch(
+            self.url_presentacion(presentacion.id),
+            {"sala": sala.id, "fecha": fecha.isoformat(), "hora_inicio": franja[0].strftime("%H:%M")},
+            format="json",
+        )
+
+    def test_mover_a_una_sala_con_sesion_la_pasa_a_esa_sesion(self):
+        respuesta = self.mover(self.p2, self.sala_2, self.dia_1, self.franjas[0])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        self.assertEqual(respuesta.data["sesion"], self.sesion_2.id)
+        self.assertTrue(self.presentacion_dentro_de_su_sesion(self.p2))
+        # El orden en la sesión de destino sigue la hora: p2 (franja 0) y p3 (franja 1).
+        self.p3.refresh_from_db()
+        self.assertEqual((self.p2.orden, self.p3.orden), (1, 2))
+
+    def test_mover_justo_despues_de_la_sesion_la_amplia(self):
+        respuesta = self.mover(self.p2, self.sala_1, self.dia_1, self.franjas[2])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        self.sesion_1.refresh_from_db()
+        self.assertEqual(self.sesion_1.hora_fin, self.franjas[2][1])
+        self.assertTrue(self.presentacion_dentro_de_su_sesion(self.p2))
+
+    def test_una_sesion_contigua_de_otra_linea_no_se_amplia(self):
+        otra_linea = LineaTematica.objects.exclude(pk=self.linea.pk).first()
+        Articulo.objects.filter(pk=self.art_2.pk).update(linea_tematica=otra_linea)
+
+        respuesta = self.mover(self.p2, self.sala_1, self.dia_1, self.franjas[2])
+
+        self.sesion_1.refresh_from_db()
+        self.assertEqual(self.sesion_1.hora_fin, self.franjas[1][1])
+        self.assertNotEqual(respuesta.data["sesion"], self.sesion_1.id)
+        self.assertEqual(Sesion.objects.get(pk=respuesta.data["sesion"]).linea_tematica, otra_linea)
+
+    def test_mover_a_un_bloque_sin_sesion_crea_una_con_su_estado(self):
+        Presentacion.objects.filter(pk=self.p2.pk).update(estado=Presentacion.Estado.PUBLICADA)
+
+        respuesta = self.mover(self.p2, self.sala_2, self.dia_2, self.franjas[3])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        nueva = Sesion.objects.get(pk=respuesta.data["sesion"])
+        self.assertEqual(
+            (nueva.sala_id, nueva.fecha, nueva.linea_tematica_id, nueva.estado),
+            (self.sala_2.id, self.dia_2, self.art_2.linea_tematica_id, Sesion.Estado.PUBLICADA),
+        )
+        self.assertTrue(self.presentacion_dentro_de_su_sesion(self.p2))
+        self.p1.refresh_from_db()
+        self.assertEqual(self.p1.orden, 1)  # la sesión de origen se renumera
+
+    def test_la_sesion_que_queda_vacia_se_elimina(self):
+        respuesta = self.mover(self.p3, self.sala_1, self.dia_1, self.franjas[2])
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        self.assertFalse(Sesion.objects.filter(pk=self.sesion_2.pk).exists())
+        self.assertTrue(self.presentacion_dentro_de_su_sesion(self.p3))
+
+    def test_no_se_reprograma_en_un_bloque_que_ya_empezo(self):
+        """Durante el evento: lo que ya empezó no se puede usar como destino."""
+        despues = timezone.make_aware(datetime.combine(self.dia_2, time(12, 0)))
+
+        with patch("agenda.services.edicion_agenda_service.timezone.now", return_value=despues):
+            ponencia = self.mover(self.p2, self.sala_1, self.dia_2, self.franjas[0])
+            sesion = self.client.patch(
+                self.url_sesion(self.sesion_2.id), {"fecha": self.dia_2.isoformat()}, format="json"
+            )
+            solo_titulo = self.client.patch(
+                self.url_sesion(self.sesion_1.id), {"titulo": "Sesión renombrada"}, format="json"
+            )
+
+        self.assertEqual(ponencia.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("ya empezó", str(ponencia.data["detail"]))
+        self.assertEqual(sesion.status_code, status.HTTP_400_BAD_REQUEST)
+        # Cambiar solo el título no mueve nada: se permite aunque el bloque ya pasó.
+        self.assertEqual(solo_titulo.status_code, status.HTTP_200_OK)
+
+    # ----------------------------------------------- HTTP y base de datos
     def test_sin_delete_y_404_para_inexistente(self):
         self.assertEqual(
             self.client.delete(self.url_presentacion(self.p1.id)).status_code,
