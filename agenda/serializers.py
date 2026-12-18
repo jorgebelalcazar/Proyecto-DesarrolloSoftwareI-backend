@@ -5,6 +5,7 @@ Serializadores de la agenda del evento.
   - SesionPropuestaSerializer: sesiones del borrador generado (HU-36).
   - PresentacionEditarSerializer y SesionEditarSerializer: edición manual (HU-37).
   - PublicarAgendaSerializer: confirmación al publicar la agenda (HU-38).
+  - AgendaSesionSerializer: sesiones de la agenda general (HU-39).
 """
 
 from django.core.validators import URLValidator
@@ -250,3 +251,67 @@ class PublicarAgendaSerializer(serializers.Serializer):
     """
 
     confirmar_sin_horario = serializers.BooleanField(default=False)
+
+
+# ---------------------------------------------------------------------------
+# HU-39: agenda general
+# ---------------------------------------------------------------------------
+DIAS_SEMANA = ("Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo")
+
+
+class AgendaPresentacionSerializer(serializers.ModelSerializer):
+    """
+    Una ponencia en la agenda general (HU-39).
+
+    Solo datos públicos del programa: título y nombres de los autores en orden
+    de firma. Nada de correos, evaluadores ni calificaciones. El detalle
+    completo de la ponencia lo da la HU-40.
+    """
+
+    titulo = serializers.CharField(source="articulo.titulo", read_only=True)
+    autores = serializers.SerializerMethodField()
+    hora_inicio = hora_hh_mm()
+    hora_fin = hora_hh_mm()
+
+    class Meta:
+        model = Presentacion
+        fields = ["id", "articulo_id", "titulo", "autores", "hora_inicio", "hora_fin", "orden"]
+
+    def get_autores(self, presentacion):
+        """Autor responsable primero y luego los coautores en su orden de firma."""
+        articulo = presentacion.articulo
+        responsable = articulo.autor_responsable
+        nombres = [f"{responsable.nombres} {responsable.apellidos}"]
+        coautores = sorted(articulo.coautores.all(), key=lambda coautor: coautor.orden)
+        nombres.extend(coautor.nombre_completo for coautor in coautores)
+        return nombres
+
+
+class AgendaSesionSerializer(serializers.ModelSerializer):
+    """
+    Una sesión de la agenda general (HU-39): una tarjeta de la vista, con su
+    sala, su línea temática y sus ponencias en orden.
+    """
+
+    dia_semana = serializers.SerializerMethodField()
+    sala = serializers.SerializerMethodField()
+    linea_tematica = serializers.SerializerMethodField()
+    hora_inicio = hora_hh_mm()
+    hora_fin = hora_hh_mm()
+    presentaciones = AgendaPresentacionSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Sesion
+        fields = [
+            "id", "titulo", "fecha", "dia_semana", "sala", "linea_tematica",
+            "hora_inicio", "hora_fin", "estado", "presentaciones",
+        ]
+
+    def get_dia_semana(self, sesion):
+        return DIAS_SEMANA[sesion.fecha.weekday()]
+
+    def get_sala(self, sesion):
+        return {"id": sesion.sala_id, "nombre": sesion.sala.nombre}
+
+    def get_linea_tematica(self, sesion):
+        return {"id": sesion.linea_tematica_id, "nombre": sesion.linea_tematica.nombre}
