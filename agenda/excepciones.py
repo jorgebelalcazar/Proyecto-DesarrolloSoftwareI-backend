@@ -33,3 +33,15 @@ class ConflictoAgenda(APIException):
     status_code = status.HTTP_400_BAD_REQUEST
     default_detail = "La reasignación genera un conflicto en la agenda."
     default_code = "conflicto_agenda"
+
+class AgendaNoGenerable(APIException):
+    """
+    No se puede generar la propuesta de agenda. Responde 400 (HU-36).
+
+    Casos: la agenda ya está publicada (HU-38), la edición no tiene salas
+    (HU-35) o la jornada no deja días hábiles ni franjas.
+    """
+
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = "No se puede generar la propuesta de agenda."
+    default_code = "agenda_no_generable"

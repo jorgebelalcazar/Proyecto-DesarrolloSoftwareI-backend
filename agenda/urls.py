@@ -2,16 +2,18 @@
 Rutas de la agenda del evento. Se montan bajo /api/ en config/urls.py.
 
 Cada historia agrega aquí su ruta, sin tocar config/urls.py:
-  - HU-35: salas/ y salas/<id>/   (salas del evento)
+  - HU-35: salas/ y salas/<id>/                       (salas del evento)
+  - HU-36: agenda/generar-ia/                          (propuesta en borrador)
+  - HU-37: agenda/sesiones/<id>/ y agenda/presentaciones/<id>/ (edición manual)
 """
 
 from django.urls import path
 
 from .views import (
-    SalaDetalleView,
-    SalasView,
     GenerarAgendaIAView,
     PresentacionEditarView,
+    SalaDetalleView,
+    SalasView,
     SesionEditarView,
 )
 
@@ -23,8 +25,8 @@ urlpatterns = [
 
     # GET, PUT y PATCH /api/salas/{id}/   (HU-35) Una sala.
     path("salas/<int:pk>/", SalaDetalleView.as_view(), name="sala-detalle"),
-    
-    # PATCH /agenda/generar-ia/ (HU-36) Generación IA
+
+    # POST /api/agenda/generar-ia/   (HU-36) Propuesta de agenda en borrador.
     path("agenda/generar-ia/", GenerarAgendaIAView.as_view(), name="agenda-generar-ia"),
 
     # GET, PUT y PATCH /api/agenda/sesiones/{id}/   (HU-37) Edición manual de una sesión.

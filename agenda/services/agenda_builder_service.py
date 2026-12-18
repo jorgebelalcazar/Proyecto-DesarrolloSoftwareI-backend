@@ -1,145 +1,143 @@
-from collections import defaultdict
-from datetime import date, time
-from typing import Any
+"""
+Verificador de choques y guardado del borrador de la agenda (HU-36.1b y HU-36.1c).
+
+  - validar_cero_choques: revisa cualquier propuesta (de la IA o del
+    algoritmo) antes de guardarla. Es la garantía de "0 choques".
+  - persistir_borrador_agenda: reemplaza el borrador anterior por el nuevo en
+    SESION y PRESENTACION, en una sola transacción.
+
+Una "asignación" es un dict con: articulo_id, linea_tematica_id, sala_id,
+fecha (date), hora_inicio y hora_fin (time).
+"""
 
 from django.db import transaction
 
-from agenda.models import Presentacion, Sala, Sesion
 from conferencias.models import Conferencia
+from core.models import LineaTematica
+
+from ..excepciones import AgendaNoGenerable
+from ..models import Presentacion, Sesion
 
 
 class ConflictoAgendaError(Exception):
-    """Se lanza cuando la propuesta viola una restricción dura de sala, franja o ponente."""
+    """La propuesta rompe una regla dura: hueco inexistente, artículo repetido o choque."""
 
 
-def validar_cero_choques(propuesta: list[dict[str, Any]]) -> None:
+def validar_cero_choques(asignaciones, ponentes, huecos_validos):
     """
-    HU-36.1b: Verificador formal de restricciones duras.
-    Comprueba:
-    1. Ningún artículo programado dos veces.
-    2. Ninguna sala con dos ponencias en la misma fecha y franja horaria.
-    3. Ningún ponente (autor responsable o coautor) asignado en salas paralelas a la misma hora.
+    Verificador de restricciones duras (HU-36.1b). Lanza ConflictoAgendaError si:
+      1. un artículo está en un hueco que no existe (día, franja o sala de otra edición);
+      2. un artículo aparece dos veces;
+      3. una sala tiene dos artículos en la misma fecha y franja;
+      4. un ponente (autor responsable o coautor) está en dos salas a la vez.
+
+    ponentes: {articulo_id: correos de sus ponentes}.
+    huecos_validos: {(fecha, hora_inicio, hora_fin, sala_id)} de la edición.
     """
     articulos_vistos = set()
-    slots_sala = set()        # (fecha, sala_id, hora_inicio)
-    slots_ponente = set()     # (fecha, ponente_key, hora_inicio)
+    salas_ocupadas = set()      # (fecha, hora_inicio, sala_id)
+    ponentes_ocupados = {}      # (fecha, hora_inicio, correo) -> articulo_id
 
-    for item in propuesta:
-        art_id = item["articulo_id"]
-        fecha = item["fecha"]
-        sala_id = item["sala_id"]
-        h_ini = item["hora_inicio"]
-        h_fin = item["hora_fin"]
+    for item in asignaciones:
+        articulo_id = item["articulo_id"]
+        fecha, inicio = item["fecha"], item["hora_inicio"]
 
-        if h_ini >= h_fin:
-            raise ConflictoAgendaError(f"Franja inválida ({h_ini} - {h_fin}) para artículo #{art_id}.")
+        if (fecha, inicio, item["hora_fin"], item["sala_id"]) not in huecos_validos:
+            raise ConflictoAgendaError(f"El artículo #{articulo_id} quedó en un día, franja o sala que no existe.")
 
-        if art_id in articulos_vistos:
-            raise ConflictoAgendaError(f"El artículo #{art_id} está duplicado en la propuesta.")
-        articulos_vistos.add(art_id)
+        if articulo_id in articulos_vistos:
+            raise ConflictoAgendaError(f"El artículo #{articulo_id} está programado dos veces.")
+        articulos_vistos.add(articulo_id)
 
-        clave_sala = (fecha, sala_id, h_ini)
-        if clave_sala in slots_sala:
+        if (fecha, inicio, item["sala_id"]) in salas_ocupadas:
             raise ConflictoAgendaError(
-                f"Choque de sala: Sala #{sala_id} tiene más de una ponencia el {fecha} a las {h_ini}."
+                f"Choque de sala: la sala #{item['sala_id']} tiene dos ponencias el {fecha} a las {inicio:%H:%M}."
             )
-        slots_sala.add(clave_sala)
+        salas_ocupadas.add((fecha, inicio, item["sala_id"]))
 
-        for pkey in item.get("ponentes_keys", []):
-            clave_ponente = (fecha, pkey, h_ini)
-            if clave_ponente in slots_ponente:
+        for correo in ponentes[articulo_id]:
+            otro = ponentes_ocupados.get((fecha, inicio, correo))
+            if otro is not None:
                 raise ConflictoAgendaError(
-                    f"Choque de ponente ({pkey}): asignado en paralelo el {fecha} a las {h_ini}."
+                    f"Choque de ponente: los artículos #{otro} y #{articulo_id} comparten "
+                    f"un ponente el {fecha} a las {inicio:%H:%M}."
                 )
-            slots_ponente.add(clave_ponente)
+            ponentes_ocupados[(fecha, inicio, correo)] = articulo_id
 
 
-@transaction.atomic
-def persistir_borrador_agenda(
-    conferencia: Conferencia,
-    propuesta: list[dict[str, Any]],
-) -> dict[str, Any]:
+def agrupar_en_sesiones(asignaciones):
     """
-    HU-36.1c: Persiste la propuesta validada en SESION y PRESENTACION en estado BORRADOR.
-    Si existe un borrador previo no publicado de la misma conferencia, lo reemplaza limpiamente.
+    Agrupa las asignaciones en sesiones: franjas SEGUIDAS de una misma línea
+    temática, en la misma sala y el mismo día.
+
+    Si entre dos ponencias hay un hueco (otra línea o el almuerzo), son dos
+    sesiones distintas: así una sesión nunca se cruza con otra en su sala.
     """
-    validar_cero_choques(propuesta)
-
-    # Limpiar borradores anteriores de la conferencia para permitir regenerar propuesta
-    Presentacion.objects.filter(
-        sesion__conferencia=conferencia,
-        estado=Presentacion.Estado.BORRADOR,
-    ).delete()
-    Sesion.objects.filter(
-        conferencia=conferencia,
-        estado=Sesion.Estado.BORRADOR,
-    ).delete()
-
-    if not propuesta:
-        return {"sesiones_creadas": 0, "presentaciones_creadas": 0, "sesiones": []}
-
-    # Agrupar ponencias por (fecha, sala_id, linea_tematica_id) para crear sesiones temáticas coherentes
-    grupos: dict[tuple[str, int, int], list[dict[str, Any]]] = defaultdict(list)
-    for item in propuesta:
-        clave = (item["fecha"], item["sala_id"], item["linea_tematica_id"])
-        grupos[clave].append(item)
-
-    salas_map = {s.id: s for s in Sala.objects.filter(conferencia=conferencia)}
-    sesiones_resumen = []
-    total_presentaciones = 0
-
-    for (fecha_iso, sala_id, linea_id), items in sorted(grupos.items()):
-        items.sort(key=lambda x: x["hora_inicio"])
-        fecha_obj = date.fromisoformat(fecha_iso)
-        h_inicio_sesion = time.fromisoformat(items[0]["hora_inicio"])
-        h_fin_sesion = time.fromisoformat(items[-1]["hora_fin"])
-        linea_nombre = items[0]["linea_tematica"]
-
-        sesion = Sesion.objects.create(
-            conferencia=conferencia,
-            sala=salas_map[sala_id],
-            linea_tematica_id=linea_id,
-            titulo=f"Sesión: {linea_nombre}",
-            fecha=fecha_obj,
-            hora_inicio=h_inicio_sesion,
-            hora_fin=h_fin_sesion,
-            estado=Sesion.Estado.BORRADOR,
+    sesiones = []
+    for item in sorted(asignaciones, key=lambda a: (a["fecha"], a["sala_id"], a["hora_inicio"])):
+        actual = sesiones[-1] if sesiones else None
+        continua = (
+            actual is not None
+            and actual[-1]["fecha"] == item["fecha"]
+            and actual[-1]["sala_id"] == item["sala_id"]
+            and actual[-1]["linea_tematica_id"] == item["linea_tematica_id"]
+            and actual[-1]["hora_fin"] == item["hora_inicio"]
         )
+        if continua:
+            actual.append(item)
+        else:
+            sesiones.append([item])
+    return sesiones
 
-        presentaciones_objs = []
-        for idx, item in enumerate(items, start=1):
-            presentaciones_objs.append(
+
+def persistir_borrador_agenda(conferencia, asignaciones):
+    """
+    Guarda la propuesta como BORRADOR en SESION y PRESENTACION (HU-36.1c).
+
+    En una sola transacción:
+      1. Bloquea la fila de la conferencia (select_for_update): si dos miembros
+         del comité generan a la vez, el segundo espera al primero.
+      2. Revisa de nuevo, ya con el bloqueo, que la agenda no esté publicada.
+      3. Borra el borrador anterior de la edición y guarda el nuevo.
+    Si algo falla, no queda ni el borrador viejo a medias ni el nuevo.
+
+    Devuelve las sesiones creadas.
+    """
+    with transaction.atomic():
+        conferencia = Conferencia.objects.select_for_update().get(pk=conferencia.pk)
+        if conferencia.agenda_publicada:
+            raise AgendaNoGenerable(
+                "La agenda ya está publicada: no se puede generar una nueva propuesta."
+            )
+
+        # Las presentaciones se borran con su sesión (on_delete=CASCADE).
+        Sesion.objects.filter(conferencia=conferencia, estado=Sesion.Estado.BORRADOR).delete()
+
+        nombres_lineas = dict(LineaTematica.objects.values_list("id", "nombre"))
+        creadas = []
+        for grupo in agrupar_en_sesiones(asignaciones):
+            primera = grupo[0]
+            sesion = Sesion.objects.create(
+                conferencia=conferencia,
+                sala_id=primera["sala_id"],
+                linea_tematica_id=primera["linea_tematica_id"],
+                titulo=f"Sesión: {nombres_lineas[primera['linea_tematica_id']]}",
+                fecha=primera["fecha"],
+                hora_inicio=primera["hora_inicio"],
+                hora_fin=grupo[-1]["hora_fin"],
+            )
+
+            Presentacion.objects.bulk_create([
                 Presentacion(
                     sesion=sesion,
                     articulo_id=item["articulo_id"],
-                    sala=salas_map[sala_id],
-                    fecha=fecha_obj,
-                    hora_inicio=time.fromisoformat(item["hora_inicio"]),
-                    hora_fin=time.fromisoformat(item["hora_fin"]),
-                    orden=idx,
-                    estado=Presentacion.Estado.BORRADOR,
+                    sala_id=item["sala_id"],
+                    fecha=item["fecha"],
+                    hora_inicio=item["hora_inicio"],
+                    hora_fin=item["hora_fin"],
+                    orden=orden,
                 )
-            )
-
-        Presentacion.objects.bulk_create(presentaciones_objs)
-        total_presentaciones += len(presentaciones_objs)
-
-        sesiones_resumen.append({
-            "sesion_id": sesion.id,
-            "titulo": sesion.titulo,
-            "fecha": fecha_iso,
-            "sala_id": sala_id,
-            "sala_nombre": salas_map[sala_id].nombre,
-            "linea_tematica_id": linea_id,
-            "linea_tematica": linea_nombre,
-            "hora_inicio": items[0]["hora_inicio"],
-            "hora_fin": items[-1]["hora_fin"],
-            "estado": sesion.estado,
-            "presentaciones": items,
-        })
-
-    return {
-        "sesiones_creadas": len(sesiones_resumen),
-        "presentaciones_creadas": total_presentaciones,
-        "sesiones": sesiones_resumen,
-    }
+                for orden, item in enumerate(grupo, start=1)
+            ])
+            creadas.append(sesion)
+    return creadas

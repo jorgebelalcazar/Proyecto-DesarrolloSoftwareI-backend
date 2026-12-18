@@ -1,314 +1,325 @@
+"""
+Propuesta automática de la agenda (HU-36.1a y HU-36.1b).
+
+Flujo de generar_propuesta_agenda(conferencia):
+  1. Reúne el catálogo: salas de la edición (HU-35), días de lunes a viernes y
+     franjas de la jornada (conferencias/jornada.py).
+  2. Toma solo los artículos con aval de la edición (CON_AVAL_PRESENTACION o
+     CON_AVAL_PUBLICACION). Los demás estados nunca entran (CP-33a).
+  3. Si hay clave, pide la propuesta a la IA (Gemini) desde el servidor. Si
+     no hay clave, o la IA falla, tarda o devuelve algo que no cumple las
+     reglas, se usa el algoritmo determinístico, que siempre las cumple.
+  4. El verificador (validar_cero_choques) revisa la propuesta final, venga de
+     donde venga: 0 choques de sala, franja y ponente (CP-33b).
+
+Privacidad: a la IA solo viajan números y códigos: el id del artículo, el id
+de su línea temática y códigos anónimos de sus ponentes (P1, P2...). Nunca
+viajan títulos, nombres ni correos (Ley 1581 de 2012, habeas data).
+
+Seguridad: la clave de la IA solo está en el .env del servidor (nunca en el
+front-end) y viaja en el encabezado x-goog-api-key, no en la URL, para que no
+quede escrita en registros de proxies ni de errores.
+"""
+
 import json
 import logging
 import urllib.request
 from collections import defaultdict
 from datetime import date, time
-from typing import Any
 
 from django.conf import settings
 
 from articulos.models import Articulo
 from conferencias.jornada import dias_de_la_agenda, franjas_de_la_jornada
-from conferencias.models import Conferencia
+
+from ..excepciones import AgendaNoGenerable
+from .agenda_builder_service import validar_cero_choques
 
 logger = logging.getLogger(__name__)
 
-# Artículos habilitados para presentarse en el evento
-ESTADOS_CON_AVAL = [
+# Únicos estados que se programan (HU-36, criterio 2). CON_AVAL_PUBLICACION es
+# la fase siguiente: esos artículos ya tuvieron el aval para presentación.
+ESTADOS_CON_AVAL = (
     Articulo.Estado.CON_AVAL_PRESENTACION,
     Articulo.Estado.CON_AVAL_PUBLICACION,
-]
+)
+
+# Motor que armó la propuesta. Son los valores que muestra el front-end.
+MOTOR_IA = "IA_GEMINI"
+MOTOR_ALGORITMO = "FALLBACK_DETERMINISTICO"
+MOTOR_NINGUNO = "NINGUNO"
+
+URL_GEMINI = "https://generativelanguage.googleapis.com/v1beta/models/{modelo}:generateContent"
 
 
-def _extraer_identificadores_ponentes(articulo: Articulo) -> list[str]:
-    """
-    Construye llaves únicas de los ponentes de un artículo (autor responsable + coautores)
-    para garantizar 0 choques de ponente en salas paralelas.
-    """
-    claves = set()
-    autor = articulo.autor_responsable
-    if autor:
-        claves.add(f"user:{autor.id}")
-        if getattr(autor, "email", None):
-            claves.add(f"email:{autor.email.strip().lower()}")
-
-    for coautor in articulo.coautores.all():
-        if coautor.correo:
-            claves.add(f"email:{coautor.correo.strip().lower()}")
-
-    return sorted(claves)
-
-
-def _serializar_articulos_avalados(conferencia: Conferencia) -> list[dict[str, Any]]:
-    """
-    Filtra estrictamente artículos habilitados con aval de la edición vigente.
-    Excluye RECHAZADO, POSTULADO, EN_REVISION, APROBADO sin aval, NO_SELECCIONADO y DESHABILITADO.
-    """
-    qs = (
-        Articulo.objects.filter(
-            conferencia=conferencia,
-            habilitado=True,
-            estado__in=ESTADOS_CON_AVAL,
-        )
+# --------------------------------------------------------------------------
+# Datos de entrada
+# --------------------------------------------------------------------------
+def articulos_con_aval(conferencia):
+    """Artículos de la edición que se pueden programar, con su autor y coautores."""
+    return (
+        Articulo.objects.filter(conferencia=conferencia, estado__in=ESTADOS_CON_AVAL)
         .select_related("linea_tematica", "autor_responsable")
         .prefetch_related("coautores")
         .order_by("linea_tematica_id", "id")
     )
 
-    items = []
-    for art in qs:
-        autor = art.autor_responsable
-        autor_nombre = (
-            getattr(autor, "get_full_name", lambda: "")().strip()
-            or getattr(autor, "nombre", "")
-            or getattr(autor, "email", f"Autor #{art.autor_responsable_id}")
-        )
-        items.append({
-            "articulo_id": art.id,
-            "titulo": art.titulo,
-            "linea_tematica_id": art.linea_tematica_id,
-            "linea_tematica": art.linea_tematica.nombre,
-            "autor_responsable_id": art.autor_responsable_id,
-            "autor_nombre": autor_nombre,
-            "ponentes_keys": _extraer_identificadores_ponentes(art),
-        })
-    return items
 
-
-def _fallback_deterministico(
-    articulos: list[dict[str, Any]],
-    salas: list[dict[str, Any]],
-    dias: list[date],
-    franjas: list[tuple[time, time]],
-) -> list[dict[str, Any]]:
+def correos_de_ponentes(articulo):
     """
-    Algoritmo determinístico de respaldo:
-    - Agrupa los artículos por Línea Temática.
-    - Asigna bloques temáticos continuos por sala y día (lunes a viernes).
-    - Garantiza 0 choques de (fecha, sala_id, hora_inicio) y 0 choques de ponente en paralelo.
+    Correos de quienes presentan el artículo: el autor responsable y sus
+    coautores, en minúsculas (la misma regla de revisiones.reglas.correos_en_conflicto).
+
+    Se compara por correo porque un coautor de un artículo puede ser el autor
+    responsable de otro: es la misma persona y no puede estar en dos salas a la vez.
     """
-    if not articulos or not salas or not dias or not franjas:
-        return []
-
-    por_linea: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for art in articulos:
-        por_linea[art["linea_tematica_id"]].append(art)
-
-    # Ordenar líneas temáticas por cantidad de artículos (desc) e ID (asc)
-    lineas_ordenadas = sorted(
-        por_linea.items(),
-        key=lambda par: (-len(par[1]), par[0]),
-    )
-
-    cola_articulos = []
-    for _, lista in lineas_ordenadas:
-        lista.sort(key=lambda x: x["articulo_id"])
-        cola_articulos.extend(lista)
-
-    ocupacion_sala = set()      # (fecha_iso, sala_id, hora_inicio_str)
-    ocupacion_ponente = set()   # (fecha_iso, ponente_key, hora_inicio_str)
-    propuesta = []
-
-    for art in cola_articulos:
-        asignado = False
-        for dia in dias:
-            if asignado:
-                break
-            fecha_iso = dia.isoformat()
-
-            for h_ini_t, h_fin_t in franjas:
-                if asignado:
-                    break
-                h_ini = h_ini_t.strftime("%H:%M")
-                h_fin = h_fin_t.strftime("%H:%M")
-
-                # Regla dura: ningún ponente puede estar en dos salas a la misma hora
-                if any((fecha_iso, pkey, h_ini) in ocupacion_ponente for pkey in art["ponentes_keys"]):
-                    continue
-
-                for sala in salas:
-                    sala_id = sala["id"]
-                    if (fecha_iso, sala_id, h_ini) in ocupacion_sala:
-                        continue
-
-                    ocupacion_sala.add((fecha_iso, sala_id, h_ini))
-                    for pkey in art["ponentes_keys"]:
-                        ocupacion_ponente.add((fecha_iso, pkey, h_ini))
-
-                    propuesta.append({
-                        "fecha": fecha_iso,
-                        "dia_semana": dia.strftime("%A"),
-                        "sala_id": sala_id,
-                        "sala_nombre": sala["nombre"],
-                        "hora_inicio": h_ini,
-                        "hora_fin": h_fin,
-                        "linea_tematica_id": art["linea_tematica_id"],
-                        "linea_tematica": art["linea_tematica"],
-                        "articulo_id": art["articulo_id"],
-                        "titulo": art["titulo"],
-                        "autor_nombre": art["autor_nombre"],
-                        "ponentes_keys": art["ponentes_keys"],
-                    })
-                    asignado = True
-                    break
-
-    return propuesta
+    correos = {articulo.autor_responsable.correo.lower()}
+    correos.update(coautor.correo.lower() for coautor in articulo.coautores.all())
+    return frozenset(correos)
 
 
-def _llamar_api_ia(
-    articulos: list[dict[str, Any]],
-    salas: list[dict[str, Any]],
-    dias: list[date],
-    franjas: list[tuple[time, time]],
-) -> list[dict[str, Any]]:
+def huecos_de_la_agenda(salas, dias, franjas):
     """
-    Cliente seguro en backend hacia Gemini API.
-    Si no hay API key, hay error HTTP/timeout o el JSON no cumple el catálogo exacto,
-    lanza excepción para activar automáticamente el fallback determinístico.
+    Todos los huecos (fecha, hora_inicio, hora_fin, sala_id) de la edición,
+    ordenados por día, hora y sala: el primero libre es siempre el más temprano.
     """
-    api_key = getattr(settings, "GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY no configurada en settings.")
-
-    model = getattr(settings, "GEMINI_MODEL", "gemini-2.5-flash")
-    timeout = getattr(settings, "IA_AGENDA_TIMEOUT", 15)
-
-    dias_iso = [d.isoformat() for d in dias]
-    franjas_str = [
-        {"hora_inicio": ini.strftime("%H:%M"), "hora_fin": fin.strftime("%H:%M")}
-        for ini, fin in franjas
+    return [
+        (dia, inicio, fin, sala.id)
+        for dia in dias
+        for inicio, fin in franjas
+        for sala in salas
     ]
 
-    prompt = (
-        "Eres un coordinador académico. Programa los siguientes artículos con aval en una agenda "
-        "agrupando sesiones coherentes por 'linea_tematica' en cada sala y día.\n"
-        "REGLAS OBLIGATORIAS:\n"
-        "1. Incluye TODOS los articulo_id entregados exactamente una vez.\n"
-        "2. Usa únicamente las fechas de FECHAS_DISPONIBLES, sala_id de SALAS y bloques de FRANJAS_DIARIAS.\n"
-        "3. Nunca asignes dos artículos a la misma (fecha, sala_id, hora_inicio).\n"
-        "4. Nunca asignes artículos que compartan algún valor en 'ponentes_keys' a la misma (fecha, hora_inicio).\n"
-        "5. Devuelve ÚNICAMENTE un JSON array con objetos de claves: "
-        "fecha, sala_id, hora_inicio, hora_fin, articulo_id.\n\n"
-        f"FECHAS_DISPONIBLES: {json.dumps(dias_iso)}\n"
-        f"SALAS: {json.dumps(salas, ensure_ascii=False)}\n"
-        f"FRANJAS_DIARIAS: {json.dumps(franjas_str)}\n"
-        f"ARTICULOS_CON_AVAL: {json.dumps(articulos, ensure_ascii=False)}"
-    )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    payload = {
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "temperature": 0.15,
-            "responseMimeType": "application/json",
-        },
+def asignacion(articulo, dia, inicio, fin, sala_id):
+    """Un artículo ubicado en un hueco de la agenda."""
+    return {
+        "articulo_id": articulo.id,
+        "linea_tematica_id": articulo.linea_tematica_id,
+        "sala_id": sala_id,
+        "fecha": dia,
+        "hora_inicio": inicio,
+        "hora_fin": fin,
     }
 
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json"},
+
+# --------------------------------------------------------------------------
+# Algoritmo determinístico (respaldo)
+# --------------------------------------------------------------------------
+def propuesta_deterministica(articulos, ponentes, salas, dias, franjas):
+    """
+    Arma la agenda sin IA. Siempre cumple las reglas duras.
+
+    Idea: cada línea temática es un bloque seguido en una sala.
+      1. Las líneas con más artículos van primero.
+      2. El primer artículo de una línea toma el hueco libre más temprano
+         (día, hora, sala): así las líneas corren en paralelo en salas distintas.
+      3. Los siguientes artículos de la línea toman el siguiente hueco libre
+         de la MISMA sala: casi siempre la franja que sigue, así la línea
+         forma una sesión continua (el almuerzo la parte en dos).
+      4. Si la sala ya no tiene huecos libres (o un ponente ya presenta a
+         esa hora), se toma el hueco libre más temprano de cualquier sala.
+    Un artículo que no cabe en ningún hueco queda sin programar.
+
+    Devuelve (asignaciones, ids de los artículos sin programar).
+    """
+    por_linea = defaultdict(list)
+    for articulo in articulos:
+        por_linea[articulo.linea_tematica_id].append(articulo)
+    lineas = sorted(por_linea.values(), key=lambda lista: (-len(lista), lista[0].linea_tematica_id))
+
+    huecos = huecos_de_la_agenda(salas, dias, franjas)
+    salas_ocupadas = set()      # (fecha, hora_inicio, sala_id)
+    ponentes_ocupados = set()   # (fecha, hora_inicio, correo)
+
+    def sirve(dia, inicio, sala_id, correos):
+        return (dia, inicio, sala_id) not in salas_ocupadas and not any(
+            (dia, inicio, correo) in ponentes_ocupados for correo in correos
+        )
+
+    asignaciones, sin_programar = [], []
+    for lista in lineas:
+        anterior = None
+        for articulo in lista:
+            correos = ponentes[articulo.id]
+            elegido = None
+
+            # Paso 3: el siguiente hueco libre de la misma sala.
+            if anterior is not None:
+                elegido = next(
+                    (
+                        hueco for hueco in huecos
+                        if hueco[3] == anterior[3]
+                        and hueco[:2] > anterior[:2]
+                        and sirve(hueco[0], hueco[1], hueco[3], correos)
+                    ),
+                    None,
+                )
+
+            # Pasos 2 y 4: el hueco libre más temprano de cualquier sala.
+            if elegido is None:
+                elegido = next(
+                    (hueco for hueco in huecos if sirve(hueco[0], hueco[1], hueco[3], correos)),
+                    None,
+                )
+
+            if elegido is None:
+                sin_programar.append(articulo.id)
+                continue
+
+            dia, inicio, fin, sala_id = elegido
+            salas_ocupadas.add((dia, inicio, sala_id))
+            ponentes_ocupados.update((dia, inicio, correo) for correo in correos)
+            asignaciones.append(asignacion(articulo, dia, inicio, fin, sala_id))
+            anterior = elegido
+
+    return asignaciones, sin_programar
+# --------------------------------------------------------------------------
+# Propuesta con IA (Gemini)
+# --------------------------------------------------------------------------
+INSTRUCCIONES_IA = """Eres el coordinador académico de una conferencia. Arma la agenda con los datos JSON de abajo.
+Reglas obligatorias:
+1. Programa CADA artículo exactamente una vez.
+2. Usa solo las fechas de "dias", los ids de "salas" y las horas de inicio de "franjas".
+3. Una sala tiene un solo artículo por fecha y hora.
+4. Dos artículos que compartan un código en "ponentes" no van a la misma fecha y hora.
+5. Agrupa los artículos de una misma "linea" en franjas seguidas de una misma sala.
+Responde SOLO un arreglo JSON de objetos con las claves: articulo_id, sala_id, fecha (AAAA-MM-DD), hora_inicio (HH:MM).
+"""
+
+
+def datos_anonimos(articulos, ponentes, salas, dias, franjas):
+    """Lo único que viaja a la IA: ids, fechas, horas y códigos anónimos de ponentes."""
+    codigos = {}
+    for articulo in articulos:
+        for correo in sorted(ponentes[articulo.id]):
+            codigos.setdefault(correo, f"P{len(codigos) + 1}")
+
+    return {
+        "dias": [dia.isoformat() for dia in dias],
+        "salas": [sala.id for sala in salas],
+        "franjas": [inicio.strftime("%H:%M") for inicio, _ in franjas],
+        "articulos": [
+            {
+                "id": articulo.id,
+                "linea": articulo.linea_tematica_id,
+                "ponentes": sorted(codigos[correo] for correo in ponentes[articulo.id]),
+            }
+            for articulo in articulos
+        ],
+    }
+
+
+def consultar_gemini(datos):
+    """
+    Envía la petición a Gemini y devuelve el arreglo que respondió.
+
+    Cualquier error (red, tiempo de espera, HTTP o JSON inválido) sale como
+    excepción: generar_propuesta_agenda la convierte en el respaldo.
+    """
+    clave = settings.GEMINI_API_KEY.strip()
+
+    cuerpo = {
+        "contents": [{"parts": [{"text": INSTRUCCIONES_IA + json.dumps(datos)}]}],
+        "generationConfig": {"temperature": 0.1, "responseMimeType": "application/json"},
+    }
+    peticion = urllib.request.Request(
+        URL_GEMINI.format(modelo=settings.GEMINI_MODEL),
+        data=json.dumps(cuerpo).encode("utf-8"),
+        headers={"Content-Type": "application/json", "x-goog-api-key": clave},
         method="POST",
     )
+    with urllib.request.urlopen(peticion, timeout=settings.IA_AGENDA_TIMEOUT) as respuesta:
+        resultado = json.loads(respuesta.read().decode("utf-8"))
 
-    with urllib.request.urlopen(req, timeout=timeout) as response:
-        raw = json.loads(response.read().decode("utf-8"))
-
-    texto_json = raw["candidates"][0]["content"]["parts"][0]["text"]
-    asignaciones = json.loads(texto_json)
-
-    if not isinstance(asignaciones, list):
-        raise ValueError("Respuesta de IA inválida: se esperaba una lista.")
-
-    art_map = {a["articulo_id"]: a for a in articulos}
-    sala_map = {s["id"]: s for s in salas}
-    dias_set = set(dias_iso)
-    franjas_set = {(f["hora_inicio"], f["hora_fin"]) for f in franjas_str}
-
-    propuesta = []
-    vistos = set()
-
-    for item in asignaciones:
-        art_id = item.get("articulo_id")
-        sala_id = item.get("sala_id")
-        fecha_iso = item.get("fecha")
-        h_ini = item.get("hora_inicio")
-        h_fin = item.get("hora_fin")
-
-        if (
-            art_id not in art_map
-            or art_id in vistos
-            or sala_id not in sala_map
-            or fecha_iso not in dias_set
-            or (h_ini, h_fin) not in franjas_set
-        ):
-            raise ValueError("La IA devolvió valores fuera de catálogo o duplicados.")
-
-        vistos.add(art_id)
-        art = art_map[art_id]
-        sala = sala_map[sala_id]
-        dia_obj = date.fromisoformat(fecha_iso)
-
-        propuesta.append({
-            "fecha": fecha_iso,
-            "dia_semana": dia_obj.strftime("%A"),
-            "sala_id": sala_id,
-            "sala_nombre": sala["nombre"],
-            "hora_inicio": h_ini,
-            "hora_fin": h_fin,
-            "linea_tematica_id": art["linea_tematica_id"],
-            "linea_tematica": art["linea_tematica"],
-            "articulo_id": art_id,
-            "titulo": art["titulo"],
-            "autor_nombre": art["autor_nombre"],
-            "ponentes_keys": art["ponentes_keys"],
-        })
-
-    if len(propuesta) != len(articulos):
-        raise ValueError("La IA no programó todos los artículos con aval.")
-
+    texto = resultado["candidates"][0]["content"]["parts"][0]["text"]
+    propuesta = json.loads(texto)
+    if not isinstance(propuesta, list):
+        raise ValueError("La IA no respondió un arreglo JSON.")
     return propuesta
 
 
-def generar_propuesta_agenda(conferencia: Conferencia) -> dict[str, Any]:
+def propuesta_con_ia(articulos, ponentes, salas, dias, franjas):
     """
-    Orquestador de HU-36.1a:
-    1. Obtiene salas reales de la conferencia (HU-35) y franjas de conferencias/jornada.py.
-    2. Filtra estrictamente artículos CON AVAL PARA PRESENTACIÓN.
-    3. Ejecuta IA en servidor y cae a algoritmo determinístico ante cualquier fallo.
+    Pide la agenda a la IA y la convierte en asignaciones.
+
+    Exige que la IA programe todos los artículos en huecos que existen; lo
+    demás (choques) lo revisa el verificador en generar_propuesta_agenda.
     """
-    salas = list(conferencia.salas.values("id", "nombre", "capacidad"))
+    respuesta = consultar_gemini(datos_anonimos(articulos, ponentes, salas, dias, franjas))
+
+    por_id = {articulo.id: articulo for articulo in articulos}
+    fin_de = dict(franjas)  # {hora_inicio: hora_fin}
+    asignaciones = []
+    for item in respuesta:
+        articulo = por_id.get(item.get("articulo_id"))
+        inicio = time.fromisoformat(item["hora_inicio"])
+        if articulo is None or inicio not in fin_de:
+            raise ValueError("La IA devolvió un artículo o una hora que no existen.")
+        asignaciones.append(asignacion(
+            articulo, date.fromisoformat(item["fecha"]), inicio, fin_de[inicio], item.get("sala_id"),
+        ))
+
+    if len(asignaciones) != len(articulos):
+        raise ValueError("La IA no programó todos los artículos exactamente una vez.")
+    return asignaciones
+
+
+# --------------------------------------------------------------------------
+# Orquestador
+# --------------------------------------------------------------------------
+def generar_propuesta_agenda(conferencia):
+    """
+    Arma la propuesta de agenda de la edición (HU-36.1a).
+
+    Lanza AgendaNoGenerable (400) si la agenda ya está publicada, si no hay
+    salas o si la jornada no deja días hábiles ni franjas.
+
+    Devuelve:
+      {"motor": "IA_GEMINI" | "FALLBACK_DETERMINISTICO" | "NINGUNO",
+       "asignaciones": [...], "sin_programar": [ids], "total_avalados": n}
+    """
+    if conferencia.agenda_publicada:
+        raise AgendaNoGenerable(
+            "La agenda ya está publicada: no se puede generar una nueva propuesta."
+        )
+
+    salas = list(conferencia.salas.order_by("id"))
     if not salas:
-        raise ValueError("No hay salas configuradas para la conferencia vigente (HU-35).")
+        raise AgendaNoGenerable("Configure al menos una sala de la edición antes de generar la agenda.")
 
     dias = dias_de_la_agenda(conferencia)
     franjas = franjas_de_la_jornada(conferencia)
     if not dias or not franjas:
-        raise ValueError("La jornada diaria o las fechas de la conferencia no generan franjas válidas.")
+        raise AgendaNoGenerable("El evento no tiene días de lunes a viernes con franjas disponibles.")
 
-    articulos = _serializar_articulos_avalados(conferencia)
+    articulos = list(articulos_con_aval(conferencia))
     if not articulos:
-        return {
-            "conferencia_id": conferencia.id,
-            "motor_utilizado": "NINGUNO",
-            "total_articulos_avalados": 0,
-            "total_programados": 0,
-            "propuesta": [],
-            "mensaje": "No existen artículos en estado CON AVAL PARA PRESENTACIÓN para programar.",
-        }
+        return {"motor": MOTOR_NINGUNO, "asignaciones": [], "sin_programar": [], "total_avalados": 0}
 
-    try:
-        propuesta = _llamar_api_ia(articulos, salas, dias, franjas)
-        motor = "IA_GEMINI"
-    except Exception as exc:
-        logger.warning("Activando fallback determinístico en agenda IA: %s", exc)
-        propuesta = _fallback_deterministico(articulos, salas, dias, franjas)
-        motor = "FALLBACK_DETERMINISTICO"
+    ponentes = {articulo.id: correos_de_ponentes(articulo) for articulo in articulos}
+    huecos_validos = set(huecos_de_la_agenda(salas, dias, franjas))
 
+    # Sin clave configurada, el algoritmo es el camino normal: no es un error.
+    if settings.GEMINI_API_KEY.strip():
+        try:
+            asignaciones = propuesta_con_ia(articulos, ponentes, salas, dias, franjas)
+            validar_cero_choques(asignaciones, ponentes, huecos_validos)
+            return {
+                "motor": MOTOR_IA,
+                "asignaciones": asignaciones,
+                "sin_programar": [],
+                "total_avalados": len(articulos),
+            }
+        except Exception as error:
+            # Solo el tipo y el mensaje del error: nunca la respuesta completa.
+            logger.warning("La IA no armó la agenda; se usa el algoritmo (%s: %s).", type(error).__name__, error)
+
+    asignaciones, sin_programar = propuesta_deterministica(articulos, ponentes, salas, dias, franjas)
+    validar_cero_choques(asignaciones, ponentes, huecos_validos)
     return {
-        "conferencia_id": conferencia.id,
-        "motor_utilizado": motor,
-        "total_articulos_avalados": len(articulos),
-        "total_programados": len(propuesta),
-        "propuesta": propuesta,
+        "motor": MOTOR_ALGORITMO,
+        "asignaciones": asignaciones,
+        "sin_programar": sin_programar,
+        "total_avalados": len(articulos),
     }

@@ -2,6 +2,8 @@
 Serializadores de la agenda del evento.
 
   - SalaSerializer: datos de una sala y sus validaciones (HU-35).
+  - SesionPropuestaSerializer: sesiones del borrador generado (HU-36).
+  - PresentacionEditarSerializer y SesionEditarSerializer: edición manual (HU-37).
 """
 
 from django.core.validators import URLValidator
@@ -9,12 +11,10 @@ from django.db import IntegrityError, transaction
 from rest_framework import serializers
 
 from conferencias.models import Conferencia
-
-from .excepciones import SinEdicionVigente
-from .models import Sala
 from core.models import LineaTematica
 
-from .models import Presentacion, Sesion
+from .excepciones import SinEdicionVigente
+from .models import Presentacion, Sala, Sesion
 from .services.edicion_agenda_service import actualizar_presentacion, actualizar_sesion
 
 # Capacidad más alta que se acepta para una sala: evita errores de digitación
@@ -179,3 +179,53 @@ class SesionEditarSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         return actualizar_sesion(instance.pk, validated_data)
+
+
+# ---------------------------------------------------------------------------
+# HU-36: respuesta de la propuesta generada
+# ---------------------------------------------------------------------------
+def hora_hh_mm():
+    """Hora de solo lectura en formato "08:00"."""
+    return serializers.TimeField(format="%H:%M", read_only=True)
+
+
+class PresentacionPropuestaSerializer(serializers.ModelSerializer):
+    """Una ponencia del borrador, con el título del artículo y el nombre de su autor."""
+
+    presentacion_id = serializers.IntegerField(source="id", read_only=True)
+    titulo = serializers.CharField(source="articulo.titulo", read_only=True)
+    autor_nombre = serializers.SerializerMethodField()
+    hora_inicio = hora_hh_mm()
+    hora_fin = hora_hh_mm()
+
+    class Meta:
+        model = Presentacion
+        fields = ["presentacion_id", "articulo_id", "titulo", "autor_nombre", "hora_inicio", "hora_fin", "orden"]
+
+    def get_autor_nombre(self, presentacion):
+        autor = presentacion.articulo.autor_responsable
+        return f"{autor.nombres} {autor.apellidos}"
+
+
+class SesionPropuestaSerializer(serializers.ModelSerializer):
+    """
+    Una sesión del borrador generado (HU-36), con sus ponencias en orden.
+
+    Usa los nombres de campo que ya lee el panel del front-end
+    (IntelligentAgendaPanel): sesion_id, sala_nombre, linea_tematica...
+    """
+
+    sesion_id = serializers.IntegerField(source="id", read_only=True)
+    sala_nombre = serializers.CharField(source="sala.nombre", read_only=True)
+    linea_tematica = serializers.CharField(source="linea_tematica.nombre", read_only=True)
+    hora_inicio = hora_hh_mm()
+    hora_fin = hora_hh_mm()
+    presentaciones = PresentacionPropuestaSerializer(many=True, read_only=True)
+
+    class Meta:
+        model = Sesion
+        fields = [
+            "sesion_id", "titulo", "fecha", "sala_id", "sala_nombre",
+            "linea_tematica_id", "linea_tematica", "hora_inicio", "hora_fin",
+            "estado", "presentaciones",
+        ]

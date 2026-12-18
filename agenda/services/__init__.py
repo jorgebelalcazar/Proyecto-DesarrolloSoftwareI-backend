@@ -1,0 +1,1 @@
+"""Servicios de la agenda: propuesta con IA y algoritmo (HU-36), edición manual (HU-37)."""
