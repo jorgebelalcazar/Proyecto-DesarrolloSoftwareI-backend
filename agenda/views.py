@@ -5,7 +5,8 @@ Vistas (endpoints) de la agenda del evento.
   GET, PUT y PATCH /api/salas/{id}/          -> una sala (HU-35, Admin o Comité).
   POST /api/agenda/generar-ia/               -> propuesta de agenda en borrador (HU-36, Admin o Comité).
   GET, PUT y PATCH /api/agenda/sesiones/{id}/       -> editar una sesión (HU-37, Comité).
-  GET, PUT y PATCH /api/agenda/presentaciones/{id}/ -> editar una ponencia (HU-37, Comité).
+  GET /api/agenda/presentaciones/{id}/       -> ficha pública de una ponencia (HU-40, cualquier usuario).
+  PUT y PATCH /api/agenda/presentaciones/{id}/ -> editar una ponencia (HU-37, Comité).
   GET y PATCH /api/agenda/publicar/          -> revisar y publicar la agenda (HU-38, Comité).
   GET /api/agenda/                           -> agenda general con filtros (HU-39, cualquier usuario).
 
@@ -16,6 +17,7 @@ asignadas a una sala; borrarla las dejaría sin lugar.
 from django.db.models import Prefetch
 from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, ValidationError
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -23,7 +25,12 @@ from conferencias.jornada import dias_de_la_agenda
 from conferencias.models import Conferencia
 from core.models import LineaTematica
 from usuarios.models import Rol
-from usuarios.permisos import IsAdminOrComitePermission, RequiereRolActivo, obtener_rol_activo
+from usuarios.permisos import (
+    IsAdminOrComitePermission,
+    RequiereRolActivo,
+    ValidarRolActivo,
+    obtener_rol_activo,
+)
 
 from .excepciones import AgendaNoGenerable, AgendaNoPublicable, SinEdicionVigente
 from .filters import AgendaFilter
@@ -32,6 +39,7 @@ from .serializers import (
     DIAS_SEMANA,
     AgendaSesionSerializer,
     PresentacionEditarSerializer,
+    PresentacionFichaSerializer,
     PublicarAgendaSerializer,
     SalaSerializer,
     SesionEditarSerializer,
@@ -40,6 +48,21 @@ from .serializers import (
 from .services.agenda_builder_service import ConflictoAgendaError, persistir_borrador_agenda
 from .services.ia_agenda_service import generar_propuesta_agenda
 from .services.publicacion_agenda_service import publicar_agenda, resumen_publicacion
+
+
+def validar_agenda_visible(request, conferencia):
+    """
+    La agenda se ve si ya está publicada (HU-38); en borrador, solo el Comité
+    o el Administrador (rol activo) la ven, para revisarla. A los demás se
+    les responde 404, como si no existiera todavía (CP-35).
+
+    La usan la agenda general (HU-39) y la ficha de cada ponencia (HU-40).
+    """
+    if conferencia.agenda_publicada:
+        return
+    if obtener_rol_activo(request) not in (Rol.Nombre.COMITE, Rol.Nombre.ADMIN):
+        raise NotFound("La agenda de la conferencia aún no ha sido publicada.")
+
 
 class SalasView(generics.ListCreateAPIView):
     """
@@ -81,6 +104,7 @@ class SalasView(generics.ListCreateAPIView):
             return Sala.objects.none()
         return Sala.objects.filter(conferencia=vigente)
 
+
 class SalaDetalleView(generics.RetrieveUpdateAPIView):
     """
     GET, PUT y PATCH /api/salas/{id}/   (HU-35.1a)
@@ -101,8 +125,8 @@ class SalaDetalleView(generics.RetrieveUpdateAPIView):
     permission_classes = [IsAdminOrComitePermission]
     queryset = Sala.objects.all()
     http_method_names = ["get", "put", "patch", "head", "options"]
-    
-    
+
+
 class GenerarAgendaIAView(APIView):
     """
     POST /api/agenda/generar-ia/   (HU-36.1a, HU-36.1b y HU-36.1c)
@@ -175,6 +199,7 @@ class GenerarAgendaIAView(APIView):
             status=status.HTTP_201_CREATED,
         )
 
+
 class SesionEditarView(generics.RetrieveUpdateAPIView):
     """
     GET, PUT y PATCH /api/agenda/sesiones/{id}/   (HU-37.1a y HU-37.1b)
@@ -195,18 +220,56 @@ class SesionEditarView(generics.RetrieveUpdateAPIView):
 
 class PresentacionEditarView(generics.RetrieveUpdateAPIView):
     """
-    GET, PUT y PATCH /api/agenda/presentaciones/{id}/   (HU-37.1a y HU-37.1b)
+    GET, PUT y PATCH /api/agenda/presentaciones/{id}/
 
-    Exclusivo para el Comité Científico (rol activo COMITE). Permite consultar
-    o reasignar la sala, el día, el horario, la sesión o el orden de una ponencia.
-    Rechaza con HTTP 400 cualquier choque de sala, ponente/coautor o franja inválida.
+    GET (HU-40.1a): ficha pública de la ponencia (ver PresentacionFichaSerializer),
+      para el modal que se abre desde la agenda. La ve cualquier usuario con
+      sesión iniciada si la agenda está publicada; en borrador, solo el Comité
+      o el Administrador (validar_agenda_visible).
+    PUT y PATCH (HU-37.1a y HU-37.1b): exclusivo del Comité Científico (rol
+      activo COMITE). Reasigna la sala, el día o el horario de una ponencia y
+      rechaza con 400 cualquier choque de sala, ponente/coautor o franja inválida.
+
+    Respuestas:
+      - 200 OK:           GET, la ficha; PUT o PATCH, la ponencia modificada.
+      - 400 Bad Request:  PUT o PATCH con un choque o un dato inválido.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    PUT o PATCH sin rol activo COMITE; o X-Rol-Activo ajeno.
+      - 404 Not Found:    no existe, o la agenda aún no se publica (GET de un no-comité).
+      - 405 Method Not Allowed: DELETE.
     """
 
-    serializer_class = PresentacionEditarSerializer
-    permission_classes = [RequiereRolActivo]
-    roles_permitidos = [Rol.Nombre.COMITE]
-    queryset = Presentacion.objects.select_related("sesion", "sala", "articulo")
     http_method_names = ["get", "put", "patch", "head", "options"]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def es_consulta(self):
+        return self.request.method in ("GET", "HEAD", "OPTIONS")
+
+    def get_permissions(self):
+        """Consultar: cualquier usuario autenticado. Editar: solo el Comité."""
+        if self.es_consulta():
+            return [IsAuthenticated(), ValidarRolActivo()]
+        return [RequiereRolActivo()]
+
+    def get_serializer_class(self):
+        return PresentacionFichaSerializer if self.es_consulta() else PresentacionEditarSerializer
+
+    def get_queryset(self):
+        """
+        La ficha sale en 2 consultas: la ponencia con sesión, conferencia, sala,
+        artículo, línea y autor (select_related) y la de sus coautores.
+        """
+        if self.es_consulta():
+            return Presentacion.objects.select_related(
+                "sesion__conferencia", "sala", "articulo__linea_tematica", "articulo__autor_responsable",
+            )
+        return Presentacion.objects.select_related("sesion", "sala", "articulo")
+
+    def get_object(self):
+        presentacion = super().get_object()
+        if self.es_consulta():
+            validar_agenda_visible(self.request, presentacion.sesion.conferencia)
+        return presentacion
 
 
 class PublicarAgendaView(APIView):
@@ -309,9 +372,7 @@ class AgendaGeneralView(APIView):
         if conferencia is None:
             raise NotFound("No hay una edición de la conferencia vigente.")
 
-        puede_ver_borrador = obtener_rol_activo(request) in (Rol.Nombre.COMITE, Rol.Nombre.ADMIN)
-        if not conferencia.agenda_publicada and not puede_ver_borrador:
-            raise NotFound("La agenda de la conferencia aún no ha sido publicada.")
+        validar_agenda_visible(request, conferencia)
 
         sesiones = (
             Sesion.objects.filter(conferencia=conferencia)
