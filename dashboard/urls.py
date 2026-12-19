@@ -1,0 +1,16 @@
+"""
+Rutas de los dashboards. Se montan bajo /api/dashboard/ en config/urls.py.
+
+  - HU-41: admin/   (Administrador)
+"""
+
+from django.urls import path
+
+from .views import DashboardAdminView
+
+app_name = "dashboard"
+
+urlpatterns = [
+    # GET /api/dashboard/admin/   (HU-41) Indicadores del Administrador.
+    path("admin/", DashboardAdminView.as_view(), name="admin"),
+]
