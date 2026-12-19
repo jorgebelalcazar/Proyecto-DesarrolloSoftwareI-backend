@@ -40,4 +40,7 @@ urlpatterns = [
     # Se monta en /api/ porque sus rutas tienen prefijos propios: /api/salas/,
     # /api/agenda/...
     path("api/", include("agenda.urls")),
+    
+    # Dashboards con indicadores por rol (HU-41 a HU-43).
+    path("api/dashboard/", include("dashboard.urls")),
 ]

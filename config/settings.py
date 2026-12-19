@@ -55,7 +55,9 @@ INSTALLED_APPS = [
     "articulos",  # Postulación y gestión de artículos (HU-14 en adelante)
     "revisiones",  # Asignación de jurados, evaluaciones y veredicto (HU-24 a HU-29)
     "agenda",  # Salas y agenda del evento (HU-35 a HU-40)
+    "dashboard",  # Dashboards con indicadores por rol (HU-41 a HU-43)
 ]
+
 
 # Modelo de usuario propio del proyecto.
 # Le indica a Django que use usuarios.Usuario en lugar de su usuario por defecto.
