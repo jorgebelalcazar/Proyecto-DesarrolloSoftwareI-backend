@@ -1,7 +1,9 @@
 """
 Vistas (endpoints) de los dashboards.
 
-  GET /api/dashboard/admin/   -> indicadores del Administrador (HU-41).
+  GET /api/dashboard/admin/    -> indicadores del Administrador (HU-41).
+  GET /api/dashboard/comite/   -> indicadores del Comité Científico (HU-42).
+  GET /api/dashboard/autor/    -> indicadores del Autor (HU-43).
 
 Todos aceptan ?conferencia=<id> para ver los datos de una edición (HU-44.1a).
 """
@@ -9,17 +11,12 @@ Todos aceptan ?conferencia=<id> para ver los datos de una edición (HU-44.1a).
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from django.db.models import Count
-from django.utils import timezone
-from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
 
-from articulos.models import Articulo
 from conferencias.models import Conferencia
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
 
-from .metricas import metricas_admin
+from .metricas import metricas_admin, metricas_autor, metricas_comite
 
 
 def conferencia_del_filtro(request):
@@ -38,7 +35,30 @@ def conferencia_del_filtro(request):
         raise ValidationError({"conferencia": ["No existe una edición con ese id."]})
 
 
-class DashboardAdminView(APIView):
+class DashboardBaseView(APIView):
+    """
+    Base de los dashboards: aplica el permiso por rol, lee ?conferencia= y
+    arma la respuesta {"conferencia": null | {"id", "nombre"}, **metricas}.
+
+    Cada dashboard solo define roles_permitidos y el método metricas().
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = []
+
+    def metricas(self, request, conferencia):
+        """Indicadores del rol. Cada dashboard lo implementa."""
+        raise NotImplementedError
+
+    def get(self, request):
+        conferencia = conferencia_del_filtro(request)
+        datos_conferencia = (
+            {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
+        )
+        return Response({"conferencia": datos_conferencia, **self.metricas(request, conferencia)})
+
+
+class DashboardAdminView(DashboardBaseView):
     """
     GET /api/dashboard/admin/   (HU-41.1a)
 
@@ -69,105 +89,67 @@ class DashboardAdminView(APIView):
       - 403 Forbidden:    el rol activo no es ADMIN (CP-38b).
     """
 
-    permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.ADMIN]
 
-    def get(self, request):
-        conferencia = conferencia_del_filtro(request)
-        datos = metricas_admin(conferencia)
-        datos_conferencia = (
-            {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
-        )
-        return Response({"conferencia": datos_conferencia, **datos})
+    def metricas(self, request, conferencia):
+        return metricas_admin(conferencia)
 
-def _obtener_proxima_fecha_limite(conferencia):
+
+class DashboardComiteView(DashboardBaseView):
     """
-    Evalúa los límites de la conferencia vigente en orden cronológico
-    y devuelve el próximo que aún no haya vencido, en hora local (Colombia).
-    """
-    ahora = timezone.now()
-    hitos = [
-        ("POSTULACION", "Cierre de postulación", getattr(conferencia, "limite_postulacion", None)),
-        ("CORRECCION", "Entrega de versión corregida", getattr(conferencia, "limite_correccion", None)),
-        ("VERSION_FINAL", "Entrega de versión final y copyright", getattr(conferencia, "limite_version_final", None)),
-    ]
+    GET /api/dashboard/comite/   (HU-42.1a)
 
-    futuros = []
-    for codigo, etiqueta, fecha in hitos:
-        if fecha and fecha >= ahora:
-            futuros.append((fecha, codigo, etiqueta))
+    Indicadores de arbitraje para las tarjetas KPI y las gráficas de
+    ApexCharts (ver metricas.metricas_comite): barras por las 5 líneas
+    temáticas, dona por estado, tasas de aceptación y rechazo (desde
+    HISTORIAL_ESTADO), avales y avance de las 3 evaluaciones por artículo.
 
-    if not futuros:
-        return None
+    Con ?conferencia=<id>, todas las cifras son de esa edición; sin él, de todas.
 
-    futuros.sort(key=lambda x: x[0])
-    fecha_utc, codigo, etiqueta = futuros[0]
-    fecha_local = timezone.localtime(fecha_utc)
-    delta = fecha_utc - ahora
+    Requiere:
+      - Token JWT en el encabezado Authorization.
+      - Rol activo COMITE.
 
-    return {
-        "tipo": codigo,
-        "etiqueta": etiqueta,
-        "fecha_limite": fecha_local.isoformat(),
-        "fecha_formateada": fecha_local.strftime("%d/%m/%Y %H:%M"),
-        "dias_restantes": delta.days,
-        "horas_restantes": delta.seconds // 3600,
-    }
-
-class DashboardAutorView(APIView):
-    """
-    HU-43.1a [BE]: GET /api/dashboard/autor/
-    Devuelve métricas personales del autor autenticado:
-    - Totales propios por estado (estrictamente autor_responsable_id = request.user.id).
-    - Conteo de avales recibidos (presentación y publicación).
-    - Próxima fecha límite activa de la conferencia vigente en hora Colombia.
+    Respuestas:
+      - 200 OK:           los indicadores (número fijo de consultas, <= 1.5 s).
+      - 400 Bad Request:  ?conferencia= no es una edición que exista.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
     """
 
-    permission_classes = [IsAuthenticated]
+    roles_permitidos = [Rol.Nombre.COMITE]
 
-    def get(self, request):
-        user = request.user
-        conferencia = Conferencia.objects.vigente()
+    def metricas(self, request, conferencia):
+        return metricas_comite(conferencia)
 
-        # Aislamiento estricto: únicamente artículos del usuario autenticado
-        qs = Articulo.objects.filter(autor_responsable_id=user.id)
-        if conferencia is not None:
-            qs = qs.filter(conferencia=conferencia)
 
-        agregados = qs.values("estado").annotate(total=Count("id"))
-        conteo_raw = {item["estado"]: item["total"] for item in agregados}
+class DashboardAutorView(DashboardBaseView):
+    """
+    GET /api/dashboard/autor/   (HU-43.1a)
 
-        # Garantiza que todos los estados aparezcan en la respuesta (con 0 si no hay)
-        por_estado = {
-            estado.value: conteo_raw.get(estado.value, 0)
-            for estado in Articulo.Estado
-        }
-        total_articulos = sum(por_estado.values())
+    Indicadores de los artículos propios del Autor para las tarjetas KPI, el
+    banner de la próxima fecha límite y el gráfico personal de ApexCharts
+    (ver metricas.metricas_autor).
 
-        avales_presentacion = (
-            por_estado.get(Articulo.Estado.CON_AVAL_PRESENTACION, 0)
-            + por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION, 0)
-        )
-        avales_publicacion = por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION, 0)
+    Privacidad (criterio 1, CP-40a): solo cuenta los artículos con
+    autor_responsable = request.user. No recibe un id de usuario: nadie
+    puede pedir las cifras de otro autor.
 
-        proxima_fecha = _obtener_proxima_fecha_limite(conferencia) if conferencia else None
+    Con ?conferencia=<id>, los artículos y el plazo son de esa edición. Sin
+    él, los artículos son de todas y el plazo es de la edición vigente.
 
-        return Response(
-            {
-                "conferencia_id": conferencia.id if conferencia else None,
-                "conferencia_nombre": conferencia.nombre if conferencia else None,
-                "total_articulos": total_articulos,
-                "por_estado": por_estado,
-                "avales": {
-                    "con_aval_presentacion": avales_presentacion,
-                    "con_aval_publicacion": avales_publicacion,
-                },
-                "proxima_fecha_limite": proxima_fecha,
-                # Formato directo para react-apexcharts (distribución personal)
-                "grafico_estados": {
-                    "labels": [estado.label for estado in Articulo.Estado],
-                    "series": [por_estado[estado.value] for estado in Articulo.Estado],
-                },
-            },
-            status=status.HTTP_200_OK,
-        )
+    Requiere:
+      - Token JWT en el encabezado Authorization.
+      - Rol activo AUTOR.
+
+    Respuestas:
+      - 200 OK:           los indicadores (número fijo de consultas, <= 1.5 s).
+      - 400 Bad Request:  ?conferencia= no es una edición que exista.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es AUTOR.
+    """
+
+    roles_permitidos = [Rol.Nombre.AUTOR]
+
+    def metricas(self, request, conferencia):
+        return metricas_autor(request.user, conferencia)
