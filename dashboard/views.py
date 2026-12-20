@@ -3,6 +3,7 @@ Vistas (endpoints) de los dashboards.
 
   GET /api/dashboard/admin/    -> indicadores del Administrador (HU-41).
   GET /api/dashboard/comite/   -> indicadores del Comité Científico (HU-42).
+  GET /api/dashboard/autor/    -> indicadores del Autor (HU-43).
 
 Todos aceptan ?conferencia=<id> para ver los datos de una edición (HU-44.1a).
 """
@@ -15,7 +16,7 @@ from conferencias.models import Conferencia
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
 
-from .metricas import metricas_admin, metricas_comite
+from .metricas import metricas_admin, metricas_autor, metricas_comite
 
 
 def conferencia_del_filtro(request):
@@ -120,3 +121,35 @@ class DashboardComiteView(DashboardBaseView):
 
     def metricas(self, request, conferencia):
         return metricas_comite(conferencia)
+
+
+class DashboardAutorView(DashboardBaseView):
+    """
+    GET /api/dashboard/autor/   (HU-43.1a)
+
+    Indicadores de los artículos propios del Autor para las tarjetas KPI, el
+    banner de la próxima fecha límite y el gráfico personal de ApexCharts
+    (ver metricas.metricas_autor).
+
+    Privacidad (criterio 1, CP-40a): solo cuenta los artículos con
+    autor_responsable = request.user. No recibe un id de usuario: nadie
+    puede pedir las cifras de otro autor.
+
+    Con ?conferencia=<id>, los artículos y el plazo son de esa edición. Sin
+    él, los artículos son de todas y el plazo es de la edición vigente.
+
+    Requiere:
+      - Token JWT en el encabezado Authorization.
+      - Rol activo AUTOR.
+
+    Respuestas:
+      - 200 OK:           los indicadores (número fijo de consultas, <= 1.5 s).
+      - 400 Bad Request:  ?conferencia= no es una edición que exista.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es AUTOR.
+    """
+
+    roles_permitidos = [Rol.Nombre.AUTOR]
+
+    def metricas(self, request, conferencia):
+        return metricas_autor(request.user, conferencia)
