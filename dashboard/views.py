@@ -9,7 +9,12 @@ Todos aceptan ?conferencia=<id> para ver los datos de una edición (HU-44.1a).
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
+from django.db.models import Count
+from django.utils import timezone
+from rest_framework import status
+from rest_framework.permissions import IsAuthenticated
 
+from articulos.models import Articulo
 from conferencias.models import Conferencia
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
@@ -74,3 +79,95 @@ class DashboardAdminView(APIView):
             {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
         )
         return Response({"conferencia": datos_conferencia, **datos})
+
+def _obtener_proxima_fecha_limite(conferencia):
+    """
+    Evalúa los límites de la conferencia vigente en orden cronológico
+    y devuelve el próximo que aún no haya vencido, en hora local (Colombia).
+    """
+    ahora = timezone.now()
+    hitos = [
+        ("POSTULACION", "Cierre de postulación", getattr(conferencia, "limite_postulacion", None)),
+        ("CORRECCION", "Entrega de versión corregida", getattr(conferencia, "limite_correccion", None)),
+        ("VERSION_FINAL", "Entrega de versión final y copyright", getattr(conferencia, "limite_version_final", None)),
+    ]
+
+    futuros = []
+    for codigo, etiqueta, fecha in hitos:
+        if fecha and fecha >= ahora:
+            futuros.append((fecha, codigo, etiqueta))
+
+    if not futuros:
+        return None
+
+    futuros.sort(key=lambda x: x[0])
+    fecha_utc, codigo, etiqueta = futuros[0]
+    fecha_local = timezone.localtime(fecha_utc)
+    delta = fecha_utc - ahora
+
+    return {
+        "tipo": codigo,
+        "etiqueta": etiqueta,
+        "fecha_limite": fecha_local.isoformat(),
+        "fecha_formateada": fecha_local.strftime("%d/%m/%Y %H:%M"),
+        "dias_restantes": delta.days,
+        "horas_restantes": delta.seconds // 3600,
+    }
+
+class DashboardAutorView(APIView):
+    """
+    HU-43.1a [BE]: GET /api/dashboard/autor/
+    Devuelve métricas personales del autor autenticado:
+    - Totales propios por estado (estrictamente autor_responsable_id = request.user.id).
+    - Conteo de avales recibidos (presentación y publicación).
+    - Próxima fecha límite activa de la conferencia vigente en hora Colombia.
+    """
+
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        conferencia = Conferencia.objects.vigente()
+
+        # Aislamiento estricto: únicamente artículos del usuario autenticado
+        qs = Articulo.objects.filter(autor_responsable_id=user.id)
+        if conferencia is not None:
+            qs = qs.filter(conferencia=conferencia)
+
+        agregados = qs.values("estado").annotate(total=Count("id"))
+        conteo_raw = {item["estado"]: item["total"] for item in agregados}
+
+        # Garantiza que todos los estados aparezcan en la respuesta (con 0 si no hay)
+        por_estado = {
+            estado.value: conteo_raw.get(estado.value, 0)
+            for estado in Articulo.Estado
+        }
+        total_articulos = sum(por_estado.values())
+
+        avales_presentacion = (
+            por_estado.get(Articulo.Estado.CON_AVAL_PRESENTACION, 0)
+            + por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION, 0)
+        )
+        avales_publicacion = por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION, 0)
+
+        proxima_fecha = _obtener_proxima_fecha_limite(conferencia) if conferencia else None
+
+        return Response(
+            {
+                "conferencia_id": conferencia.id if conferencia else None,
+                "conferencia_nombre": conferencia.nombre if conferencia else None,
+                "total_articulos": total_articulos,
+                "por_estado": por_estado,
+                "avales": {
+                    "con_aval_presentacion": avales_presentacion,
+                    "con_aval_publicacion": avales_publicacion,
+                },
+                "proxima_fecha_limite": proxima_fecha,
+                # Formato directo para react-apexcharts (distribución personal)
+                "grafico_estados": {
+                    "labels": [estado.label for estado in Articulo.Estado],
+                    "series": [por_estado[estado.value] for estado in Articulo.Estado],
+                },
+            },
+            status=status.HTTP_200_OK,
+        )
