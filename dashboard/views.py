@@ -14,7 +14,7 @@ from conferencias.models import Conferencia
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
 
-from .metricas import metricas_admin
+from .metricas import metricas_admin, metricas_comite
 
 
 def conferencia_del_filtro(request):
@@ -70,6 +70,40 @@ class DashboardAdminView(APIView):
     def get(self, request):
         conferencia = conferencia_del_filtro(request)
         datos = metricas_admin(conferencia)
+        datos_conferencia = (
+            {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
+        )
+        return Response({"conferencia": datos_conferencia, **datos})
+
+class DashboardComiteView(APIView):
+    """
+    GET /api/dashboard/comite/   (HU-42.1a)
+
+    Indicadores científicos y de arbitraje para las tarjetas KPI y las
+    gráficas de ApexCharts (ver metricas.metricas_comite): barras por las
+    5 líneas temáticas, dona por estado, tasas de aceptación/rechazo, avales
+    y progreso de evaluaciones pendientes vs completadas.
+
+    Con ?conferencia=<id> filtra todas las métricas a esa edición; sin él,
+    considera todas las ediciones.
+
+    Requiere:
+    - Token JWT en el encabezado Authorization.
+    - Rol activo COMITE.
+
+    Respuestas:
+    - 200 OK:           los indicadores (número fijo de consultas, <= 1.5 s).
+    - 400 Bad Request:  ?conferencia= no es una edición que exista.
+    - 401 Unauthorized: no se envió un token válido.
+    - 403 Forbidden:    el rol activo no es COMITE.
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = [Rol.Nombre.COMITE]
+
+    def get(self, request):
+        conferencia = conferencia_del_filtro(request)
+        datos = metricas_comite(conferencia)
         datos_conferencia = (
             {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
         )
