@@ -18,12 +18,12 @@ from django.db.models import Count, Q
 from django.db.models.functions import TruncMonth
 from django.utils import timezone
 
-from articulos.models import Articulo
+from articulos.models import Articulo, HistorialEstado
 from conferencias.models import Conferencia
-from usuarios.models import Rol, Usuario
 from core.models import LineaTematica
 from revisiones.models import Revision
 from revisiones.reglas import JURADOS_POR_ARTICULO
+from usuarios.models import Rol, Usuario
 
 # Meses de la gráfica de actividad, contando el mes actual.
 MESES_ACTIVIDAD = 6
@@ -133,149 +133,184 @@ def metricas_admin(conferencia=None):
     }
 
 
-ESTADOS_ACEPTADOS = (
-    Articulo.Estado.APROBADO,
+# Estados con aval para la agenda: los mismos que programa la HU-36.
+# CON_AVAL_PUBLICACION es la fase siguiente: ya tuvo el aval para presentación.
+ESTADOS_CON_AVAL_AGENDA = (
     Articulo.Estado.CON_AVAL_PRESENTACION,
     Articulo.Estado.CON_AVAL_PUBLICACION,
 )
 
 
 def porcentaje(parte, total):
-    """Porcentaje redondeado a 2 decimales; devuelve 0.0 si el total es 0."""
+    """Porcentaje con 2 decimales. Devuelve 0.0 si el total es 0 (sin dividir por cero)."""
     if not total:
         return 0.0
-    return round((parte * 100) / total, 2)
+    return round(parte * 100 / total, 2)
+
+
+def veredictos_de_los_jurados(articulos):
+    """
+    Artículos aceptados y rechazados por los jurados, según HISTORIAL_ESTADO.
+
+    El veredicto (HU-29) deja en el historial el paso a APROBADO o a RECHAZADO,
+    y el historial nunca se edita ni se borra. Por eso la tasa se calcula ahí y
+    no con el estado actual: un artículo aprobado que después quedó
+    NO_SELECCIONADO (HU-34) o fue deshabilitado (HU-21) sigue habiendo sido
+    aceptado por los jurados (CP-39b).
+
+    Una sola consulta. distinct=True cuenta cada artículo una vez.
+    """
+    return HistorialEstado.objects.filter(articulo__in=articulos).aggregate(
+        aceptados=Count(
+            "articulo", filter=Q(estado_nuevo=Articulo.Estado.APROBADO), distinct=True
+        ),
+        rechazados=Count(
+            "articulo", filter=Q(estado_nuevo=Articulo.Estado.RECHAZADO), distinct=True
+        ),
+    )
+
+
+def avance_por_articulo(articulos):
+    """
+    {evaluaciones completadas: artículos} de los artículos en arbitraje, en una
+    sola consulta. Ejemplo con 3 jurados: {0: 1, 1: 0, 2: 1, 3: 5}.
+
+    En arbitraje = no deshabilitado y con al menos un jurado asignado: un
+    artículo POSTULADO todavía no tiene evaluaciones que avanzar.
+    """
+    en_arbitraje = (
+        articulos.exclude(estado=Articulo.Estado.DESHABILITADO)
+        .annotate(
+            asignadas=Count("revisiones"),
+            completadas=Count(
+                "revisiones", filter=Q(revisiones__estado=Revision.Estado.COMPLETADA)
+            ),
+        )
+        .filter(asignadas__gt=0)
+    )
+    conteos = {
+        f"con_{cantidad}": Count("id", filter=Q(completadas=cantidad))
+        for cantidad in range(JURADOS_POR_ARTICULO)
+    }
+    # La última barra ("3 de 3") también recoge cualquier caso con más.
+    conteos[f"con_{JURADOS_POR_ARTICULO}"] = Count(
+        "id", filter=Q(completadas__gte=JURADOS_POR_ARTICULO)
+    )
+    totales = en_arbitraje.aggregate(**conteos)
+    return {cantidad: totales[f"con_{cantidad}"] for cantidad in range(JURADOS_POR_ARTICULO + 1)}
 
 
 def metricas_comite(conferencia=None):
     """
     Indicadores del dashboard del Comité Científico (HU-42.1a).
 
-    Con "conferencia", todas las métricas corresponden solo a esa edición;
-    sin ella, a toda la plataforma. Mantiene un número fijo de consultas
-    (7 consultas en PostgreSQL con 3 jurados, independiente del volumen).
+    Con "conferencia", todas las cifras son de esa edición; sin ella, de todas.
+    Son 5 consultas fijas, haya los artículos que haya (<= 1.5 s).
 
     Devuelve:
       {"kpis": {"articulos_totales", "en_revision", "aceptados", "rechazados",
                 "tasa_aceptacion", "tasa_rechazo", "con_aval_agenda",
                 "con_aval_publicacion", "revisiones_pendientes",
                 "revisiones_completadas"},
-       "articulos_por_linea": [{"id", "nombre", "total"}, ...],
-       "articulos_por_estado": [{"estado", "etiqueta", "total"}, ...],
-       "tasas": {"aceptados", "rechazados", "no_seleccionados", "evaluados",
+       "articulos_por_linea": [{"id", "nombre", "total"}, ...],      (las 5)
+       "articulos_por_estado": [{"estado", "etiqueta", "total"}, ...], (los 8)
+       "tasas": {"aceptados", "rechazados", "evaluados",
                  "tasa_aceptacion", "tasa_rechazo"},
        "avales": {"pendientes_aval_presentacion", "solo_aval_presentacion",
-                  "con_aval_publicacion", "con_aval_agenda",
-                  "no_seleccionados"},
+                  "con_aval_publicacion", "con_aval_agenda", "no_seleccionados"},
        "avance_evaluaciones": {"asignadas", "completadas", "pendientes",
-                               "porcentaje_completadas",
-                               "porcentaje_pendientes",
+                               "porcentaje_completadas", "porcentaje_pendientes",
                                "por_articulo": [{"evaluaciones_completadas",
                                                  "etiqueta", "total"}, ...]}}
     """
     articulos = Articulo.objects.all()
+    # Las revisiones de un artículo deshabilitado ya no se van a hacer.
     revisiones = Revision.objects.exclude(articulo__estado=Articulo.Estado.DESHABILITADO)
-    filtro_linea = None
+    del_filtro = None
     if conferencia is not None:
         articulos = articulos.filter(conferencia=conferencia)
         revisiones = revisiones.filter(articulo__conferencia=conferencia)
-        filtro_linea = Q(articulos__conferencia=conferencia)
+        del_filtro = Q(articulos__conferencia=conferencia)
 
+    # Consulta 1: artículos por estado (dona).
     por_estado = dict(articulos.values_list("estado").annotate(total=Count("id")))
 
+    # Consulta 2: artículos por línea temática (barras). Las 5 aparecen, con 0 si no tienen.
     por_linea = list(
-        LineaTematica.objects.annotate(
-            total=Count("articulos", filter=filtro_linea)
-        )
+        LineaTematica.objects.annotate(total=Count("articulos", filter=del_filtro))
         .order_by("nombre")
         .values("id", "nombre", "total")
     )
 
-    totales_rev = revisiones.aggregate(
+    # Consulta 3: tasas de aceptación y rechazo, desde HISTORIAL_ESTADO.
+    veredictos = veredictos_de_los_jurados(articulos)
+    aceptados, rechazados = veredictos["aceptados"], veredictos["rechazados"]
+    evaluados = aceptados + rechazados
+
+    # Consulta 4: revisiones pendientes y completadas.
+    total_revisiones = revisiones.aggregate(
         asignadas=Count("id"),
         completadas=Count("id", filter=Q(estado=Revision.Estado.COMPLETADA)),
         pendientes=Count("id", filter=Q(estado=Revision.Estado.PENDIENTE)),
     )
 
-    articulos_con_rev = articulos.exclude(estado=Articulo.Estado.DESHABILITADO).annotate(
-        rev_completadas=Count(
-            "revisiones",
-            filter=Q(revisiones__estado=Revision.Estado.COMPLETADA),
-        )
-    )
-    avance_articulos = {}
-    for cantidad in range(JURADOS_POR_ARTICULO):
-        avance_articulos[cantidad] = articulos_con_rev.filter(
-            rev_completadas=cantidad
-        ).count()
-    avance_articulos[JURADOS_POR_ARTICULO] = articulos_con_rev.filter(
-        rev_completadas__gte=JURADOS_POR_ARTICULO
-    ).count()
+    # Consulta 5: avance de las 3 evaluaciones de cada artículo.
+    avance = avance_por_articulo(articulos)
 
-    aceptados = sum(por_estado.get(estado.value, 0) for estado in ESTADOS_ACEPTADOS)
-    rechazados = por_estado.get(Articulo.Estado.RECHAZADO.value, 0)
-    no_seleccionados = por_estado.get(Articulo.Estado.NO_SELECCIONADO.value, 0)
-    pendientes_aval_presentacion = por_estado.get(Articulo.Estado.APROBADO.value, 0)
-    solo_aval_presentacion = por_estado.get(Articulo.Estado.CON_AVAL_PRESENTACION.value, 0)
-    con_aval_publicacion = por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION.value, 0)
-    con_aval_agenda = solo_aval_presentacion + con_aval_publicacion
-
-    evaluados = aceptados + rechazados
+    con_aval_publicacion = por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION, 0)
+    con_aval_agenda = sum(por_estado.get(estado, 0) for estado in ESTADOS_CON_AVAL_AGENDA)
     tasa_aceptacion = porcentaje(aceptados, evaluados)
     tasa_rechazo = porcentaje(rechazados, evaluados)
-
-    asignadas = totales_rev["asignadas"]
-    completadas = totales_rev["completadas"]
-    pendientes = totales_rev["pendientes"]
 
     return {
         "kpis": {
             "articulos_totales": sum(por_estado.values()),
-            "en_revision": por_estado.get(Articulo.Estado.EN_REVISION.value, 0),
+            "en_revision": por_estado.get(Articulo.Estado.EN_REVISION, 0),
             "aceptados": aceptados,
             "rechazados": rechazados,
             "tasa_aceptacion": tasa_aceptacion,
             "tasa_rechazo": tasa_rechazo,
             "con_aval_agenda": con_aval_agenda,
             "con_aval_publicacion": con_aval_publicacion,
-            "revisiones_pendientes": pendientes,
-            "revisiones_completadas": completadas,
+            "revisiones_pendientes": total_revisiones["pendientes"],
+            "revisiones_completadas": total_revisiones["completadas"],
         },
         "articulos_por_linea": por_linea,
         "articulos_por_estado": [
-            {
-                "estado": estado.value,
-                "etiqueta": estado.label,
-                "total": por_estado.get(estado.value, 0),
-            }
+            {"estado": estado.value, "etiqueta": estado.label, "total": por_estado.get(estado.value, 0)}
             for estado in Articulo.Estado
         ],
         "tasas": {
             "aceptados": aceptados,
             "rechazados": rechazados,
-            "no_seleccionados": no_seleccionados,
             "evaluados": evaluados,
             "tasa_aceptacion": tasa_aceptacion,
             "tasa_rechazo": tasa_rechazo,
         },
         "avales": {
-            "pendientes_aval_presentacion": pendientes_aval_presentacion,
-            "solo_aval_presentacion": solo_aval_presentacion,
+            # Aprobados por los jurados que esperan el aval para presentación (HU-31).
+            "pendientes_aval_presentacion": por_estado.get(Articulo.Estado.APROBADO, 0),
+            "solo_aval_presentacion": por_estado.get(Articulo.Estado.CON_AVAL_PRESENTACION, 0),
             "con_aval_publicacion": con_aval_publicacion,
+            # Los que entran en la agenda (HU-36): presentación + publicación.
             "con_aval_agenda": con_aval_agenda,
-            "no_seleccionados": no_seleccionados,
+            "no_seleccionados": por_estado.get(Articulo.Estado.NO_SELECCIONADO, 0),
         },
         "avance_evaluaciones": {
-            "asignadas": asignadas,
-            "completadas": completadas,
-            "pendientes": pendientes,
-            "porcentaje_completadas": porcentaje(completadas, asignadas),
-            "porcentaje_pendientes": porcentaje(pendientes, asignadas),
+            "asignadas": total_revisiones["asignadas"],
+            "completadas": total_revisiones["completadas"],
+            "pendientes": total_revisiones["pendientes"],
+            "porcentaje_completadas": porcentaje(
+                total_revisiones["completadas"], total_revisiones["asignadas"]
+            ),
+            "porcentaje_pendientes": porcentaje(
+                total_revisiones["pendientes"], total_revisiones["asignadas"]
+            ),
             "por_articulo": [
                 {
                     "evaluaciones_completadas": cantidad,
                     "etiqueta": f"{cantidad} de {JURADOS_POR_ARTICULO} evaluaciones",
-                    "total": avance_articulos[cantidad],
+                    "total": avance[cantidad],
                 }
                 for cantidad in range(JURADOS_POR_ARTICULO + 1)
             ],
