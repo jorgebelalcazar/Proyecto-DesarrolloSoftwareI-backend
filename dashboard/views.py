@@ -1,7 +1,8 @@
 """
 Vistas (endpoints) de los dashboards.
 
-  GET /api/dashboard/admin/   -> indicadores del Administrador (HU-41).
+  GET /api/dashboard/admin/    -> indicadores del Administrador (HU-41).
+  GET /api/dashboard/comite/   -> indicadores del Comité Científico (HU-42).
 
 Todos aceptan ?conferencia=<id> para ver los datos de una edición (HU-44.1a).
 """
@@ -33,7 +34,30 @@ def conferencia_del_filtro(request):
         raise ValidationError({"conferencia": ["No existe una edición con ese id."]})
 
 
-class DashboardAdminView(APIView):
+class DashboardBaseView(APIView):
+    """
+    Base de los dashboards: aplica el permiso por rol, lee ?conferencia= y
+    arma la respuesta {"conferencia": null | {"id", "nombre"}, **metricas}.
+
+    Cada dashboard solo define roles_permitidos y el método metricas().
+    """
+
+    permission_classes = [RequiereRolActivo]
+    roles_permitidos = []
+
+    def metricas(self, request, conferencia):
+        """Indicadores del rol. Cada dashboard lo implementa."""
+        raise NotImplementedError
+
+    def get(self, request):
+        conferencia = conferencia_del_filtro(request)
+        datos_conferencia = (
+            {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
+        )
+        return Response({"conferencia": datos_conferencia, **self.metricas(request, conferencia)})
+
+
+class DashboardAdminView(DashboardBaseView):
     """
     GET /api/dashboard/admin/   (HU-41.1a)
 
@@ -64,47 +88,35 @@ class DashboardAdminView(APIView):
       - 403 Forbidden:    el rol activo no es ADMIN (CP-38b).
     """
 
-    permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.ADMIN]
 
-    def get(self, request):
-        conferencia = conferencia_del_filtro(request)
-        datos = metricas_admin(conferencia)
-        datos_conferencia = (
-            {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
-        )
-        return Response({"conferencia": datos_conferencia, **datos})
+    def metricas(self, request, conferencia):
+        return metricas_admin(conferencia)
 
-class DashboardComiteView(APIView):
+
+class DashboardComiteView(DashboardBaseView):
     """
     GET /api/dashboard/comite/   (HU-42.1a)
 
-    Indicadores científicos y de arbitraje para las tarjetas KPI y las
-    gráficas de ApexCharts (ver metricas.metricas_comite): barras por las
-    5 líneas temáticas, dona por estado, tasas de aceptación/rechazo, avales
-    y progreso de evaluaciones pendientes vs completadas.
+    Indicadores de arbitraje para las tarjetas KPI y las gráficas de
+    ApexCharts (ver metricas.metricas_comite): barras por las 5 líneas
+    temáticas, dona por estado, tasas de aceptación y rechazo (desde
+    HISTORIAL_ESTADO), avales y avance de las 3 evaluaciones por artículo.
 
-    Con ?conferencia=<id> filtra todas las métricas a esa edición; sin él,
-    considera todas las ediciones.
+    Con ?conferencia=<id>, todas las cifras son de esa edición; sin él, de todas.
 
     Requiere:
-    - Token JWT en el encabezado Authorization.
-    - Rol activo COMITE.
+      - Token JWT en el encabezado Authorization.
+      - Rol activo COMITE.
 
     Respuestas:
-    - 200 OK:           los indicadores (número fijo de consultas, <= 1.5 s).
-    - 400 Bad Request:  ?conferencia= no es una edición que exista.
-    - 401 Unauthorized: no se envió un token válido.
-    - 403 Forbidden:    el rol activo no es COMITE.
+      - 200 OK:           los indicadores (número fijo de consultas, <= 1.5 s).
+      - 400 Bad Request:  ?conferencia= no es una edición que exista.
+      - 401 Unauthorized: no se envió un token válido.
+      - 403 Forbidden:    el rol activo no es COMITE.
     """
 
-    permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
-    def get(self, request):
-        conferencia = conferencia_del_filtro(request)
-        datos = metricas_comite(conferencia)
-        datos_conferencia = (
-            {"id": conferencia.id, "nombre": conferencia.nombre} if conferencia else None
-        )
-        return Response({"conferencia": datos_conferencia, **datos})
+    def metricas(self, request, conferencia):
+        return metricas_comite(conferencia)
