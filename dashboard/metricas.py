@@ -316,3 +316,102 @@ def metricas_comite(conferencia=None):
             ],
         },
     }
+
+
+# Plazos que dependen del Autor, en orden cronológico. limite_revision no está
+# porque es el plazo de los jurados. La base de datos ya garantiza el orden
+# (CHECK de la HU-13): postulación < revisión < corrección < versión final.
+PLAZOS_DEL_AUTOR = (
+    ("POSTULACION", "limite_postulacion", "Cierre de postulación"),
+    ("CORRECCION", "limite_correccion", "Entrega de la versión corregida"),
+    ("VERSION_FINAL", "limite_version_final", "Entrega de la versión final"),
+)
+
+
+def proxima_fecha_limite(conferencia, ahora=None):
+    """
+    Próximo plazo del Autor que todavía no vence, o None si ya vencieron todos.
+
+    Como los plazos van en orden, el primero que no ha vencido es el más
+    cercano. Un plazo vence después de su hora exacta (igual que la
+    postulación de la HU-14). La fecha sale en hora de Colombia (-05:00) para
+    que el front arme el conteo regresivo con Day.js (CP-40b).
+
+    "ahora" solo se pasa en las pruebas, para fijar el momento.
+    """
+    if conferencia is None:
+        return None
+    ahora = ahora or timezone.now()
+    for tipo, campo, etiqueta in PLAZOS_DEL_AUTOR:
+        fecha = getattr(conferencia, campo)
+        if fecha >= ahora:
+            restante = fecha - ahora
+            return {
+                "tipo": tipo,
+                "etiqueta": etiqueta,
+                "fecha_limite": timezone.localtime(fecha).isoformat(),
+                "dias_restantes": restante.days,
+                "horas_restantes": restante.seconds // 3600,
+                "conferencia": {"id": conferencia.id, "nombre": conferencia.nombre},
+            }
+    return None
+
+
+def metricas_autor(usuario, conferencia=None):
+    """
+    Indicadores del dashboard del Autor (HU-43.1a).
+
+    Privacidad (criterio 1): solo cuenta los artículos con
+    autor_responsable = usuario. Firmar como coautor no los suma, porque los
+    coautores no son cuentas del sistema (HU-15).
+
+    Con "conferencia", los artículos y el plazo son de esa edición. Sin ella,
+    los artículos son de todas las ediciones y el plazo es de la vigente.
+    Son 2 consultas fijas.
+
+    Devuelve:
+      {"kpis": {"articulos_totales", "en_evaluacion", "con_aval_presentacion",
+                "con_aval_publicacion"},
+       "articulos_por_estado": [{"estado", "etiqueta", "total"}, ...], (los 8)
+       "avales": {"esperando_aval", "con_aval_presentacion",
+                  "con_aval_publicacion", "no_seleccionados"},
+       "proxima_fecha_limite": null | {"tipo", "etiqueta", "fecha_limite",
+                                       "dias_restantes", "horas_restantes",
+                                       "conferencia": {"id", "nombre"}}}
+    """
+    articulos = Articulo.objects.filter(autor_responsable=usuario)
+    if conferencia is not None:
+        articulos = articulos.filter(conferencia=conferencia)
+
+    # Consulta 1: los artículos del Autor por estado.
+    por_estado = dict(articulos.values_list("estado").annotate(total=Count("id")))
+    # Consulta 2 (solo sin filtro): la edición vigente, para el plazo.
+    edicion_del_plazo = conferencia if conferencia is not None else Conferencia.objects.vigente()
+
+    # Un CON_AVAL_PUBLICACION ya recibió antes el aval para presentación.
+    con_aval_publicacion = por_estado.get(Articulo.Estado.CON_AVAL_PUBLICACION, 0)
+    con_aval_presentacion = sum(por_estado.get(estado, 0) for estado in ESTADOS_CON_AVAL_AGENDA)
+
+    return {
+        "kpis": {
+            "articulos_totales": sum(por_estado.values()),
+            "en_evaluacion": (
+                por_estado.get(Articulo.Estado.POSTULADO, 0)
+                + por_estado.get(Articulo.Estado.EN_REVISION, 0)
+            ),
+            "con_aval_presentacion": con_aval_presentacion,
+            "con_aval_publicacion": con_aval_publicacion,
+        },
+        "articulos_por_estado": [
+            {"estado": estado.value, "etiqueta": estado.label, "total": por_estado.get(estado.value, 0)}
+            for estado in Articulo.Estado
+        ],
+        "avales": {
+            # Aprobados por los jurados que esperan el aval para presentación (HU-31).
+            "esperando_aval": por_estado.get(Articulo.Estado.APROBADO, 0),
+            "con_aval_presentacion": con_aval_presentacion,
+            "con_aval_publicacion": con_aval_publicacion,
+            "no_seleccionados": por_estado.get(Articulo.Estado.NO_SELECCIONADO, 0),
+        },
+        "proxima_fecha_limite": proxima_fecha_limite(edicion_del_plazo),
+    }
