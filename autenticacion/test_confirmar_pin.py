@@ -186,6 +186,30 @@ class ConfirmarPinTests(APITestCase):
         self.codigo.refresh_from_db()
         self.assertEqual(self.codigo.intentos, 0)
 
+        # ------------------------------------------------- Clave igual a la actual
+    def test_la_nueva_clave_no_puede_ser_igual_a_la_actual(self):
+        respuesta = self.confirmar(clave=CLAVE_ACTUAL)
+
+        self.assertEqual(respuesta.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(respuesta.data["clave"], ["La nueva clave no puede ser igual a la actual."])
+        # El PIN no se gastó ni sumó un intento.
+        self.codigo.refresh_from_db()
+        self.assertEqual((self.codigo.usado, self.codigo.intentos), (False, 0))
+
+    def test_tras_rechazar_la_clave_igual_el_mismo_pin_sirve_con_otra(self):
+        self.confirmar(clave=CLAVE_ACTUAL)
+
+        respuesta = self.confirmar()
+
+        self.assertEqual(respuesta.status_code, status.HTTP_200_OK)
+        self.usuario.refresh_from_db()
+        self.assertTrue(self.usuario.check_password(CLAVE_NUEVA))
+
+    def test_con_pin_erroneo_no_revela_si_la_clave_es_la_actual(self):
+        respuesta = self.confirmar(pin="000000", clave=CLAVE_ACTUAL)
+
+        self.assert_pin_rechazado(respuesta)
+        self.assertNotIn("clave", respuesta.data)
 
 @patch("autenticacion.serializers.verificar_captcha", return_value=True)
 class FlujoRecuperacionTests(APITestCase):
