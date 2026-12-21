@@ -6,3 +6,5 @@ __pycache__/
 db.sqlite3
 # Configuración personal del editor
 .vscode/
+# Estáticos que genera collectstatic en el despliegue (build.sh)
+staticfiles/
