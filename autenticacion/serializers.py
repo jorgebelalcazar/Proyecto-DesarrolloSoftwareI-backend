@@ -138,19 +138,16 @@ class SolicitarPinSerializer(serializers.Serializer):
         return datos
 
 
-class ConfirmarPinSerializer(serializers.Serializer):
+class VerificarPinSerializer(serializers.Serializer):
     """
-    Datos del formulario "Cambiar mi clave con el PIN" (HU-07).
+    Datos para comprobar el PIN sin cambiar la clave (HU-07, verificar-pin).
 
     Entrada (JSON):
-      - correo:             correo de la cuenta (el mismo del paso 1).
-      - pin:                los 6 dígitos que llegaron por correo.
-      - clave:              la nueva clave.
-      - confirmacion_clave: la nueva clave, otra vez.
+      - correo: correo de la cuenta (el mismo del paso 1).
+      - pin:    los 6 dígitos que llegaron por correo.
 
     Aquí solo se valida el FORMATO. El PIN se compara con el hash en el
-    servicio confirmar_recuperacion. Así, una clave débil o un PIN mal
-    escrito se rechazan sin gastar ninguno de los 3 intentos del código.
+    servicio validar_pin: un PIN mal escrito se rechaza sin gastar intentos.
     """
 
     correo = serializers.EmailField()
@@ -161,6 +158,21 @@ class ConfirmarPinSerializer(serializers.Serializer):
         write_only=True,
         error_messages={"invalid": "El código debe tener exactamente 6 dígitos."},
     )
+
+
+class ConfirmarPinSerializer(VerificarPinSerializer):
+    """
+    Datos del formulario "Cambiar mi clave con el PIN" (HU-07).
+
+    Entrada (JSON):
+      - correo y pin:       los mismos de VerificarPinSerializer.
+      - clave:              la nueva clave.
+      - confirmacion_clave: la nueva clave, otra vez.
+
+    Aquí solo se valida el FORMATO. El PIN se compara con el hash en el
+    servicio confirmar_recuperacion. Así, una clave débil o un PIN mal
+    escrito se rechazan sin gastar ninguno de los 3 intentos del código.
+    """
 
     # Mismo manejo de la clave que en el registro (HU-01).
     clave = serializers.CharField(

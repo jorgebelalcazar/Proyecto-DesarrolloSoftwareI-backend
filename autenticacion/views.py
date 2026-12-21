@@ -5,12 +5,14 @@ Vistas (endpoints) de la autenticación.
   POST /api/auth/refresh/  -> renueva el token de acceso (vista de Simple JWT).
   GET  /api/auth/sesion/   -> devuelve los datos del usuario del token.
   POST /api/auth/solicitar-pin/ -> envía el PIN de recuperación de clave (HU-06).
+  POST /api/auth/verificar-pin/ -> comprueba el PIN sin gastarlo (HU-07).
   POST /api/auth/confirmar-pin/ -> verifica el PIN y cambia la clave (HU-07).
   POST /api/auth/logout/   -> cierra la sesión: invalida el token de renovación (HU-05).
 """
 
 from django.contrib.auth.models import update_last_login
 from rest_framework import status
+from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -21,13 +23,20 @@ from core.limites import LimitarIntentosMixin
 from usuarios.models import CodigoRecuperacion
 
 from .excepciones import PinInvalido, ServicioCorreoNoDisponible, SesionNoValida
-from .recuperacion import CorreoNoEnviado, confirmar_recuperacion, solicitar_recuperacion
+from .recuperacion import (
+    ClaveIgualALaActual,
+    CorreoNoEnviado,
+    confirmar_recuperacion,
+    solicitar_recuperacion,
+    verificar_recuperacion,
+)
 from .serializers import (
     ConfirmarPinSerializer,
     LoginSerializer,
     LogoutSerializer,
     SolicitarPinSerializer,
     UsuarioSesionSerializer,
+    VerificarPinSerializer,
 )
 
 # Respuesta única de la solicitud del PIN: es la misma exista o no el correo.
@@ -151,6 +160,49 @@ class SolicitarPinView(LimitarIntentosMixin, APIView):
             status=status.HTTP_200_OK,
         )
 
+class VerificarPinView(LimitarIntentosMixin, APIView):
+    """
+    POST /api/auth/verificar-pin/   (HU-07)
+
+    Paso intermedio opcional de la recuperación: comprueba el PIN antes de
+    que el front muestre el formulario de la nueva clave. NO cambia la clave
+    ni gasta el PIN; confirmar-pin lo vuelve a verificar al final.
+
+    Para que no sirva para adivinar el PIN, comparte con confirmar-pin:
+      - los 3 intentos de cada código (un error aquí cuenta allá);
+      - el límite por IP (alcance "confirmar_pin", core/limites.py);
+      - el mismo mensaje de error, sin importar la causa.
+
+    Respuestas:
+      - 200 OK: el PIN es correcto y sigue vigente.
+      - 400 Bad Request:
+          * PIN que no son 6 dígitos o correo inválido: error en el campo;
+          * PIN que no sirve: "El código no es válido o ya venció..." en
+            "detail", el mismo mensaje de confirmar-pin.
+      - 429 Too Many Requests: demasiados intentos desde la misma IP.
+    """
+
+    # Endpoint público: quien recupera su clave no puede iniciar sesión.
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    # El mismo alcance que confirmar-pin: los dos endpoints suman al mismo límite.
+    throttle_scope = "confirmar_pin"
+
+    def post(self, request):
+        # Paso 1: validar el formato (400 por campo si falla; no gasta intentos).
+        serializer = VerificarPinSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        datos = serializer.validated_data
+
+        # Paso 2: comprobar el PIN sin gastarlo.
+        if not verificar_recuperacion(datos["correo"], datos["pin"]):
+            raise PinInvalido()
+
+        return Response(
+            {"detail": "El código es válido. Ya puede escribir su nueva clave."},
+            status=status.HTTP_200_OK,
+        )
 
 class ConfirmarPinView(LimitarIntentosMixin, APIView):
     """
@@ -166,6 +218,8 @@ class ConfirmarPinView(LimitarIntentosMixin, APIView):
       - 400 Bad Request:
           * datos con formato inválido (PIN que no son 6 dígitos, clave débil,
             claves que no coinciden): error en el campo correspondiente;
+          * PIN correcto, pero la nueva clave es igual a la actual: error en
+            "clave". El PIN no se gasta y se puede intentar con otra clave;
           * PIN que no sirve: "El código no es válido o ya venció..." en
             "detail", el mismo mensaje sin importar la causa.
       - 429 Too Many Requests: demasiados intentos desde la misma IP
@@ -178,7 +232,7 @@ class ConfirmarPinView(LimitarIntentosMixin, APIView):
     # Endpoint público: quien recupera su clave no puede iniciar sesión.
     permission_classes = [AllowAny]
     authentication_classes = []
-    
+
     # Límite por IP, además de los 3 intentos de cada PIN: frena a quien
     # pide PIN tras PIN para probar combinaciones.
     throttle_scope = "confirmar_pin"
@@ -190,7 +244,10 @@ class ConfirmarPinView(LimitarIntentosMixin, APIView):
         datos = serializer.validated_data
 
         # Paso 2: verificar el PIN y cambiar la clave.
-        clave_cambiada = confirmar_recuperacion(datos["correo"], datos["pin"], datos["clave"])
+        try:
+            clave_cambiada = confirmar_recuperacion(datos["correo"], datos["pin"], datos["clave"])
+        except ClaveIgualALaActual:
+            raise ValidationError({"clave": ["La nueva clave no puede ser igual a la actual."]})
         if not clave_cambiada:
             raise PinInvalido()
 

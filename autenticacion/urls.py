@@ -2,13 +2,21 @@
 Rutas de la autenticación. Se montan bajo /api/auth/ en config/urls.py.
 
 La recuperación de clave tiene dos pasos: solicitar-pin/ (HU-06) y
-confirmar-pin/ (HU-07). El cierre de sesión es logout/ (HU-05).
+confirmar-pin/ (HU-07). Entre los dos, el front puede usar verificar-pin/
+para comprobar el PIN sin gastarlo. El cierre de sesión es logout/ (HU-05).
 """
 
 from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
 
-from .views import ConfirmarPinView, LoginView, LogoutView, SesionView, SolicitarPinView
+from .views import (
+    ConfirmarPinView,
+    LoginView,
+    LogoutView,
+    SesionView,
+    SolicitarPinView,
+    VerificarPinView,
+)
 
 app_name = "autenticacion"
 
@@ -27,6 +35,9 @@ urlpatterns = [
 
     # POST /api/auth/solicitar-pin/   (HU-06) Envía el PIN de recuperación por correo.
     path("solicitar-pin/", SolicitarPinView.as_view(), name="solicitar-pin"),
+
+    # POST /api/auth/verificar-pin/   (HU-07) Comprueba el PIN sin gastarlo.
+    path("verificar-pin/", VerificarPinView.as_view(), name="verificar-pin"),
 
     # POST /api/auth/confirmar-pin/   (HU-07) Verifica el PIN y cambia la clave.
     path("confirmar-pin/", ConfirmarPinView.as_view(), name="confirmar-pin"),
