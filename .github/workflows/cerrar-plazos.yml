@@ -1,0 +1,44 @@
+# Cierre automático de plazos (HU-34), programado en GitHub Actions (HU-44).
+#
+# Corre "python manage.py cerrar_plazos" todos los días a las 00:10 de
+# Colombia: pasa a NO_SELECCIONADO los artículos con el plazo de corrección
+# o de versión final vencido sin entrega. Como consulta la base de datos a
+# diario, también evita que Supabase pause el proyecto por inactividad.
+#
+# Usa dos secretos del repositorio (Settings > Secrets and variables > Actions):
+#   DATABASE_URL: la del "Session pooler" de Supabase (la misma de Render).
+#   SECRET_KEY:   la misma de Render.
+# Nunca se escriben en este archivo ni en el código.
+
+name: Cerrar plazos vencidos
+
+on:
+  schedule:
+    # Hora UTC: 05:10 UTC = 00:10 en Colombia (UTC-5, sin horario de verano).
+    - cron: "10 5 * * *"
+  # Botón "Run workflow" en la pestaña Actions, para ejecutarlo a mano.
+  workflow_dispatch:
+
+jobs:
+  cerrar-plazos:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+
+      - name: Instalar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version-file: ".python-version"
+          cache: "pip"
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Cerrar plazos vencidos
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: python manage.py cerrar_plazos

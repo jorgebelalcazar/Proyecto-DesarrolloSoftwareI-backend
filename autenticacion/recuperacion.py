@@ -23,6 +23,7 @@ import logging
 import secrets
 from datetime import timedelta
 
+from anymail.exceptions import AnymailError
 from django.conf import settings
 from django.contrib.auth.hashers import make_password
 from django.core.mail import send_mail
@@ -82,9 +83,10 @@ def enviar_correo_pin(usuario, pin):
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[usuario.correo],
         )
-    except OSError as error:
+    except (OSError, AnymailError) as error:
         # OSError cubre los fallos de red y del servidor SMTP (smtplib los
-        # hereda). Se registra en la consola del servidor para diagnosticarlo.
+        # hereda). AnymailError, los rechazos de Brevo en producción, como un
+        # remitente sin verificar o una clave de API inválida (HU-44).
         logger.error("No fue posible enviar el PIN a %s: %s", usuario.correo, error)
         raise CorreoNoEnviado() from error
 

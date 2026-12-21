@@ -1,0 +1,3 @@
+# Los scripts de shell siempre con fin de línea LF, aunque se editen en
+# Windows: con CRLF, bash de Render falla con "\r: command not found".
+*.sh text eol=lf

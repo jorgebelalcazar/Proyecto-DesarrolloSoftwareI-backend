@@ -30,7 +30,22 @@ load_dotenv(BASE_DIR / ".env")
 # SECURITY WARNING: keep the secret key used in production secret!
 SECRET_KEY = os.getenv("SECRET_KEY")
 DEBUG = os.getenv("DEBUG", "False") == "True"
-ALLOWED_HOSTS = ["127.0.0.1", "localhost"]
+
+
+def lista_del_entorno(nombre, por_defecto=""):
+    """Lee una variable del .env con valores separados por comas: "a,b" -> ["a", "b"]."""
+    return [valor.strip() for valor in os.getenv(nombre, por_defecto).split(",") if valor.strip()]
+
+
+# Dominios desde los que se puede llamar al back-end. En local, los de siempre;
+# en Render, el dominio del servicio (por ejemplo, nexo-api.onrender.com).
+ALLOWED_HOSTS = lista_del_entorno("ALLOWED_HOSTS", "127.0.0.1,localhost")
+
+# Render escribe solo esta variable con el dominio del servicio: así no hay
+# que repetirlo en ALLOWED_HOSTS. En local no existe y no agrega nada.
+RENDER_EXTERNAL_HOSTNAME = os.getenv("RENDER_EXTERNAL_HOSTNAME")
+if RENDER_EXTERNAL_HOSTNAME:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
 
 # Application definition
 
@@ -56,6 +71,7 @@ INSTALLED_APPS = [
     "revisiones",  # Asignación de jurados, evaluaciones y veredicto (HU-24 a HU-29)
     "agenda",  # Salas y agenda del evento (HU-35 a HU-40)
     "dashboard",  # Dashboards con indicadores por rol (HU-41 a HU-43)
+    "anymail",  # Envío de correos por API (Brevo) en producción (HU-44)
 ]
 
 
@@ -100,6 +116,16 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 DATABASES = {
     "default": dj_database_url.config(conn_max_age=600, ssl_require=True)
+}
+
+# En Render, DATABASE_URL es la del "Session pooler" de Supabase (IPv4): la
+# conexión directa de Supabase es solo IPv6 y Render no la alcanza.
+# conn_health_checks revisa que la conexión reutilizada siga viva antes de
+# usarla, por si el pooler la cerró.
+DATABASES = {
+    "default": dj_database_url.config(
+        conn_max_age=600, conn_health_checks=True, ssl_require=True
+    )
 }
 
 # Base de datos para las pruebas automáticas.
@@ -148,12 +174,30 @@ USE_TZ = True
 
 STATIC_URL = 'static/'
 
+# Carpeta donde "collectstatic" reúne los estáticos para servirlos en
+# producción (build.sh). No se sube al repositorio (.gitignore).
+STATIC_ROOT = BASE_DIR / "staticfiles"
+
+STORAGES = {
+    "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
+    # WhiteNoise los entrega comprimidos (gzip/brotli).
+    "staticfiles": {"BACKEND": "whitenoise.storage.CompressedStaticFilesStorage"},
+}
+
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
-CORS_ALLOWED_ORIGINS = ["http://localhost:5173"]
+# Orígenes del front-end que pueden llamar a la API. En local, Vite; en
+# producción, el dominio de Vercel (por ejemplo, https://nexo.vercel.app).
+CORS_ALLOWED_ORIGINS = lista_del_entorno("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
+
+# Orígenes de confianza para formularios con CSRF, como el login del panel
+# /admin/ en Render (https://nexo-api.onrender.com).
+CSRF_TRUSTED_ORIGINS = lista_del_entorno("CSRF_TRUSTED_ORIGINS")
+if RENDER_EXTERNAL_HOSTNAME:
+    CSRF_TRUSTED_ORIGINS.append(f"https://{RENDER_EXTERNAL_HOSTNAME}")
 
 # Encabezados que el front-end puede enviar: los de siempre más el del rol activo.
 # Sin esta línea, el navegador bloquearía el encabezado X-Rol-Activo (HU-02 y HU-04).
@@ -279,4 +323,60 @@ DEFAULT_FROM_EMAIL = os.getenv("DEFAULT_FROM_EMAIL", "Nexo <no-responder@nexo.lo
 # Tiempo máximo de espera del servidor de correo, en segundos.
 # Sin este límite, un servidor SMTP caído dejaría la petición esperando.
 EMAIL_TIMEOUT = 10
+
+# Brevo por API (HU-44). Render gratis bloquea el SMTP (puertos 465 y 587),
+# así que en producción el correo sale por HTTPS con django-anymail:
+#   EMAIL_BACKEND=anymail.backends.brevo.EmailBackend
+#   BREVO_API_KEY=<clave de Brevo>      (solo en las variables de Render)
+#   DEFAULT_FROM_EMAIL=<remitente verificado en Brevo>
+# En local se sigue usando la consola, o Gmail con contraseña de aplicación.
+ANYMAIL = {"BREVO_API_KEY": os.getenv("BREVO_API_KEY", "")}
+
+
+# ---------------------------------------------------------------------------
+# Producción (HU-44): HTTPS y registros
+# ---------------------------------------------------------------------------
+# PRODUCCION=True solo en Render. En local y en las pruebas queda en False,
+# porque estas reglas exigen HTTPS y el servidor de desarrollo usa HTTP.
+PRODUCCION = os.getenv("PRODUCCION", "False") == "True"
+
+if PRODUCCION:
+    # WhiteNoise sirve los estáticos (CSS del panel /admin/) que reúne
+    # collectstatic en build.sh, sin un servidor aparte. Va justo después de
+    # SecurityMiddleware. En local no hace falta: runserver los sirve solo.
+    MIDDLEWARE.insert(
+        MIDDLEWARE.index("django.middleware.security.SecurityMiddleware") + 1,
+        "whitenoise.middleware.WhiteNoiseMiddleware",
+    )
+
+    # Render recibe el HTTPS y le pasa la petición a Django por HTTP, avisando
+    # en este encabezado que el original era HTTPS.
+    SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
+    # Redirige HTTP -> HTTPS, salvo /api/salud/: el chequeo interno de Render
+    # llega por HTTP y debe recibir 200, no una redirección.
+    SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r"^api/salud/$"]
+    # Las cookies (sesión y CSRF del panel /admin/) solo viajan por HTTPS.
+    SESSION_COOKIE_SECURE = True
+    CSRF_COOKIE_SECURE = True
+    # HSTS: el navegador recuerda por 1 hora que el sitio solo usa HTTPS.
+    # Es corto a propósito; se puede subir cuando el despliegue esté estable.
+    SECURE_HSTS_SECONDS = 3600
+    # check --deploy sugiere HSTS para los subdominios y la lista "preload"
+    # de los navegadores. No aplican: el dominio es de Render (onrender.com),
+    # no nuestro, y la lista preload exige ser dueño del dominio.
+    SILENCED_SYSTEM_CHECKS = ["security.W005", "security.W021"]
+
+    # Con DEBUG=False, Django no muestra en la consola los errores 500. Esto
+    # los envía a la consola, que en Render es la pestaña "Logs". Solo en
+    # producción: en las pruebas llenaría la salida con los errores esperados.
+    LOGGING = {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "handlers": {"consola": {"class": "logging.StreamHandler"}},
+        "root": {"handlers": ["consola"], "level": "WARNING"},
+        "loggers": {
+            "django": {"handlers": ["consola"], "level": "ERROR", "propagate": False},
+        },
+    }
 

@@ -9,6 +9,7 @@ texto plano y en HTML: el cliente de correo muestra el que pueda.
 
 import logging
 
+from anymail.exceptions import AnymailError
 from django.conf import settings
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
@@ -49,8 +50,10 @@ def avisar_deshabilitacion(articulo):
             from_email=settings.DEFAULT_FROM_EMAIL,
             recipient_list=[autor.correo],
         )
-    except OSError as error:
-        # OSError cubre los fallos de red y del servidor SMTP (smtplib los hereda).
+    except (OSError, AnymailError) as error:
+        # OSError cubre los fallos de red y del servidor SMTP (smtplib los
+        # hereda). AnymailError, los rechazos de Brevo en producción, como un
+        # remitente sin verificar o una clave de API inválida (HU-44).
         logger.error(
             "No fue posible avisar al autor %s que el artículo %s fue deshabilitado: %s",
             autor.correo, articulo.id, error,
