@@ -1,0 +1,51 @@
+# Pruebas automáticas del back-end (CI, HU-44).
+#
+# Corre "python manage.py test" en cada Pull Request hacia main y en cada
+# push a main. El PR muestra ✅ si todas las pruebas pasan o ❌ si alguna falla.
+#
+# No usa secretos ni toca Supabase: con "manage.py test" el proyecto usa
+# SQLite en memoria. El SECRET_KEY de abajo es solo para las pruebas; NO es
+# el de Render y no sirve para nada fuera de este workflow.
+
+name: Pruebas back-end
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  # Botón "Run workflow" en la pestaña Actions, para ejecutarlo a mano.
+  workflow_dispatch:
+
+# Solo lectura del repositorio: el workflow no puede modificar nada.
+permissions:
+  contents: read
+
+# Si se sube otro commit al mismo PR, cancela la ejecución anterior.
+concurrency:
+  group: pruebas-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v6
+
+      - name: Instalar Python
+        uses: actions/setup-python@v6
+        with:
+          python-version-file: ".python-version"
+          cache: "pip"
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      # "manage.py test" también revisa la configuración de Django (checks).
+      - name: Correr las pruebas
+        env:
+          SECRET_KEY: clave-solo-para-pruebas-de-la-ci-no-es-secreta-1234567890
+        run: python manage.py test
