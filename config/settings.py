@@ -114,10 +114,6 @@ WSGI_APPLICATION = 'config.wsgi.application'
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
 
-DATABASES = {
-    "default": dj_database_url.config(conn_max_age=600, ssl_require=True)
-}
-
 # En Render, DATABASE_URL es la del "Session pooler" de Supabase (IPv4): la
 # conexión directa de Supabase es solo IPv6 y Render no la alcanza.
 # conn_health_checks revisa que la conexión reutilizada siga viva antes de
