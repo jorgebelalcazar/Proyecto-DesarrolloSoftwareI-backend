@@ -12,6 +12,7 @@ from django.db.models import Case, IntegerField, Value, When
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
+from drf_spectacular.utils import extend_schema
 from rest_framework import generics, status
 from rest_framework.response import Response
 from rest_framework.views import APIView
@@ -23,6 +24,7 @@ from articulos.almacenamiento import (
 )
 from articulos.models import Articulo
 from conferencias.models import Conferencia
+from core.openapi import OBJETO
 from core.paginacion import PaginacionEstandar
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
@@ -85,6 +87,7 @@ class AsignacionAutomaticaView(APIView):
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
+    @extend_schema(request=None, responses=OBJETO)
     def post(self, request):
         conferencia = Conferencia.objects.vigente()
         resultado = asignar_jurados_automaticamente(conferencia, request.user)
@@ -119,12 +122,14 @@ class JuradosArticuloView(APIView):
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
+    @extend_schema(responses=OBJETO)
     def get(self, request, pk):
         articulo = get_object_or_404(
             Articulo.objects.select_related("autor_responsable", "linea_tematica"), pk=pk
         )
         return Response(datos_asignacion_manual(articulo))
 
+    @extend_schema(request=AsignacionManualSerializer, responses=OBJETO)
     def put(self, request, pk):
         # Paso 1: 404 si el artículo no existe.
         get_object_or_404(Articulo, pk=pk)
@@ -156,6 +161,9 @@ class RevisionesDelJuradoMixin:
 
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
+    # Solo para la documentación OpenAPI: indica el modelo sin consultar nada.
+    # Los datos reales salen de get_queryset (filtrado por el jurado del token).
+    queryset = Revision.objects.none()
 
     def get_queryset(self):
         return (
@@ -297,6 +305,7 @@ class RegistrarEvaluacionView(APIView):
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
+    @extend_schema(request=RegistrarEvaluacionSerializer, responses=OBJETO)
     def post(self, request, pk):
         # Paso 1: forma de los datos (400 por campo).
         serializer = RegistrarEvaluacionSerializer(data=request.data)
@@ -354,6 +363,7 @@ class AvalView(APIView):
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
+    @extend_schema(responses=OBJETO)
     def get(self, request, pk):
         # Paso 1: 404 o 403.
         revision = revision_del_jurado(pk, request.user)
@@ -374,6 +384,7 @@ class AvalView(APIView):
             "conteo": conteo_de_avales(articulo, self.tipo),
         })
 
+    @extend_schema(request=RegistrarAvalSerializer, responses={201: OBJETO})
     def post(self, request, pk):
         # Paso 1: 404 o 403 antes de mirar los datos.
         revision_del_jurado(pk, request.user)
@@ -483,5 +494,6 @@ class EvaluarNoSeleccionadosView(APIView):
     permission_classes = [RequiereRolActivo]
     roles_permitidos = [Rol.Nombre.COMITE]
 
+    @extend_schema(request=None, responses=OBJETO)
     def post(self, request):
         return Response(cerrar_plazos_vencidos(usuario=request.user), status=status.HTTP_200_OK)

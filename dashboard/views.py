@@ -8,10 +8,13 @@ Vistas (endpoints) de los dashboards.
 Todos aceptan ?conferencia=<id> para ver los datos de una edición (HU-44.1a).
 """
 
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from core.openapi import OBJETO
 from conferencias.models import Conferencia
 from usuarios.models import Rol
 from usuarios.permisos import RequiereRolActivo
@@ -50,6 +53,15 @@ class DashboardBaseView(APIView):
         """Indicadores del rol. Cada dashboard lo implementa."""
         raise NotImplementedError
 
+    @extend_schema(
+        parameters=[
+            OpenApiParameter(
+                "conferencia", OpenApiTypes.INT,
+                description="Id de la edición. Sin este parámetro se incluyen todas las ediciones.",
+            )
+        ],
+        responses=OBJETO,
+    )
     def get(self, request):
         conferencia = conferencia_del_filtro(request)
         datos_conferencia = (

@@ -278,7 +278,7 @@ class AgendaPresentacionSerializer(serializers.ModelSerializer):
         model = Presentacion
         fields = ["id", "articulo_id", "titulo", "autores", "hora_inicio", "hora_fin", "orden"]
 
-    def get_autores(self, presentacion):
+    def get_autores(self, presentacion) -> list[str]:
         """Autor responsable primero y luego los coautores en su orden de firma."""
         articulo = presentacion.articulo
         responsable = articulo.autor_responsable
@@ -308,13 +308,13 @@ class AgendaSesionSerializer(serializers.ModelSerializer):
             "hora_inicio", "hora_fin", "estado", "presentaciones",
         ]
 
-    def get_dia_semana(self, sesion):
+    def get_dia_semana(self, sesion) -> str:
         return DIAS_SEMANA[sesion.fecha.weekday()]
 
-    def get_sala(self, sesion):
+    def get_sala(self, sesion) -> dict:
         return {"id": sesion.sala_id, "nombre": sesion.sala.nombre}
 
-    def get_linea_tematica(self, sesion):
+    def get_linea_tematica(self, sesion) -> dict:
         return {"id": sesion.linea_tematica_id, "nombre": sesion.linea_tematica.nombre}
 
 
@@ -352,15 +352,15 @@ class PresentacionFichaSerializer(serializers.ModelSerializer):
             "autores", "fecha", "dia_semana", "hora_inicio", "hora_fin", "sala", "sesion", "estado",
         ]
 
-    def get_palabras_clave(self, presentacion):
+    def get_palabras_clave(self, presentacion) -> list[str]:
         """"IA, redes" -> ["IA", "redes"], para mostrarlas como chips."""
         return [palabra.strip() for palabra in presentacion.articulo.palabras_clave.split(",") if palabra.strip()]
 
-    def get_linea_tematica(self, presentacion):
+    def get_linea_tematica(self, presentacion) -> dict:
         linea = presentacion.articulo.linea_tematica
         return {"id": linea.id, "nombre": linea.nombre}
 
-    def get_autores(self, presentacion):
+    def get_autores(self, presentacion) -> list[dict]:
         """Autor responsable primero y luego los coautores en su orden de firma, con su afiliación."""
         articulo = presentacion.articulo
         responsable = articulo.autor_responsable
@@ -372,12 +372,12 @@ class PresentacionFichaSerializer(serializers.ModelSerializer):
             autores.append({"nombre": coautor.nombre_completo, "afiliacion": coautor.afiliacion})
         return autores
 
-    def get_dia_semana(self, presentacion):
+    def get_dia_semana(self, presentacion) -> str:
         return DIAS_SEMANA[presentacion.fecha.weekday()]
 
-    def get_sala(self, presentacion):
+    def get_sala(self, presentacion) -> dict:
         sala = presentacion.sala
         return {"id": sala.id, "nombre": sala.nombre, "enlace_virtual": sala.enlace_virtual}
 
-    def get_sesion(self, presentacion):
+    def get_sesion(self, presentacion) -> dict:
         return {"id": presentacion.sesion_id, "titulo": presentacion.sesion.titulo}

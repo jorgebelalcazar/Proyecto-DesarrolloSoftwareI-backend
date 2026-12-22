@@ -8,6 +8,7 @@ app sin tocar este archivo.
 
 from django.contrib import admin
 from django.urls import include, path
+from drf_spectacular.views import SpectacularAPIView, SpectacularSwaggerView
 
 from core.views import LineaTematicaListView, salud
 
@@ -43,4 +44,8 @@ urlpatterns = [
     
     # Dashboards con indicadores por rol (HU-41 a HU-43).
     path("api/dashboard/", include("dashboard.urls")),
+
+    # Documentación de la API (HU-44): esquema OpenAPI y Swagger UI.
+    path("api/esquema/", SpectacularAPIView.as_view(), name="esquema"),
+    path("api/docs/", SpectacularSwaggerView.as_view(url_name="esquema"), name="docs"),
 ]

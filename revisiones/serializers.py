@@ -105,27 +105,27 @@ class RevisionBandejaSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = fields
 
-    def get_linea_tematica(self, revision):
+    def get_linea_tematica(self, revision) -> dict:
         linea = revision.articulo.linea_tematica
         return {"id": linea.id, "nombre": linea.nombre}
 
-    def get_puede_evaluar(self, revision):
+    def get_puede_evaluar(self, revision) -> bool:
         """True si la revisión sigue pendiente y no ha vencido el plazo de revisión."""
         limite = revision.articulo.conferencia.limite_revision
         return revision.estado == Revision.Estado.PENDIENTE and timezone.now() <= limite
 
-    def get_version_pdf(self, revision):
+    def get_version_pdf(self, revision) -> int | None:
         version = ultima_version(revision.articulo)
         return version.numero if version else None
 
-    def get_url_pdf(self, revision):
+    def get_url_pdf(self, revision) -> str | None:
         """Enlace firmado de la versión vigente, o None si no hay PDF o Supabase falló."""
         version = ultima_version(revision.articulo)
         if version is None:
             return None
         return self.context.get("urls", {}).get(version.ruta_pdf)
 
-    def get_vence_en_segundos(self, revision):
+    def get_vence_en_segundos(self, revision) -> int | None:
         return VIGENCIA_URL_FIRMADA_SEGUNDOS if self.get_url_pdf(revision) else None
 
 
@@ -152,7 +152,7 @@ class RevisionDetalleSerializer(RevisionBandejaSerializer):
         ]
         read_only_fields = fields
 
-    def get_rubrica(self, revision):
+    def get_rubrica(self, revision) -> list[dict]:
         return [
             {
                 "id": criterio.id,
@@ -163,7 +163,7 @@ class RevisionDetalleSerializer(RevisionBandejaSerializer):
             for criterio in revision.articulo.conferencia.criterios.all()
         ]
 
-    def get_calificaciones(self, revision):
+    def get_calificaciones(self, revision) -> list[dict]:
         return [
             {"criterio": c.criterio_id, "puntaje": c.puntaje}
             for c in revision.calificaciones.all()

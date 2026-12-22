@@ -392,7 +392,7 @@ class ArticuloResumenSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = fields
 
-    def get_motivo_no_seleccionado(self, articulo):
+    def get_motivo_no_seleccionado(self, articulo) -> str | None:
         """
         La observación del cambio a NO_SELECCIONADO (HU-34.2a), o None.
 
@@ -572,7 +572,7 @@ class HistorialVersionSerializer(VersionArticuloSerializer):
     def get_url(self, version):
         return self.context.get("urls", {}).get(version.ruta_pdf)
 
-    def get_vence_en_segundos(self, version):
+    def get_vence_en_segundos(self, version) -> int | None:
         return VIGENCIA_URL_FIRMADA_SEGUNDOS if self.get_url(version) else None
 
 
@@ -675,7 +675,7 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
         ]
         read_only_fields = fields
 
-    def get_acciones(self, articulo):
+    def get_acciones(self, articulo) -> dict:
         """
         Qué puede hacer con este artículo el usuario que lo consulta.
 
@@ -718,7 +718,7 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
             ),
         }
 
-    def get_retroalimentacion(self, articulo):
+    def get_retroalimentacion(self, articulo) -> dict | None:
         """
         Las evaluaciones de los jurados, anónimas, una vez hay veredicto (HU-29.1b).
 
@@ -778,7 +778,7 @@ class ArticuloDetalleSerializer(ArticuloCatalogoSerializer):
             "calificaciones": calificaciones,
         }
 
-    def get_pdf(self, articulo):
+    def get_pdf(self, articulo) -> dict | None:
         """
         Datos de la versión más reciente del PDF y su enlace firmado.
 

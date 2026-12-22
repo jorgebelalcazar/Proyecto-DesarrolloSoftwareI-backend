@@ -10,3 +10,6 @@ db.sqlite3
 staticfiles/
 # Reportes de la prueba de carga (scripts/prueba_carga.py)
 reporte_carga_*.md
+
+# Esquema OpenAPI exportado a mano (se sirve en vivo en /api/esquema/)
+esquema.yml
