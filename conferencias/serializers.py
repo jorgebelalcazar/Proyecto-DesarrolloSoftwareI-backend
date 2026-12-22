@@ -13,6 +13,8 @@ settings.py). Si el front-end envía una fecha con hora sin zona horaria,
 Django la interpreta también como hora de Colombia.
 """
 
+from datetime import date
+
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import serializers
@@ -115,10 +117,10 @@ class ConferenciaSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "agenda_publicada"]
 
-    def get_dias_agenda(self, conferencia):
+    def get_dias_agenda(self, conferencia) -> list[date]:
         return dias_de_la_agenda(conferencia)
 
-    def get_franjas(self, conferencia):
+    def get_franjas(self, conferencia) -> list[dict]:
         return [
             {"inicio": inicio.strftime("%H:%M"), "fin": fin.strftime("%H:%M")}
             for inicio, fin in franjas_de_la_jornada(conferencia)

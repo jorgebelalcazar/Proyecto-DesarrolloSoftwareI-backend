@@ -15,6 +15,7 @@ asignadas a una sala; borrarla las dejaría sin lugar.
 """
 
 from django.db.models import Prefetch
+from drf_spectacular.utils import extend_schema
 from rest_framework import generics, status
 from rest_framework.exceptions import NotFound, ValidationError
 from rest_framework.permissions import IsAuthenticated
@@ -24,6 +25,7 @@ from rest_framework.views import APIView
 from conferencias.jornada import dias_de_la_agenda
 from conferencias.models import Conferencia
 from core.models import LineaTematica
+from core.openapi import OBJETO
 from usuarios.models import Rol
 from usuarios.permisos import (
     IsAdminOrComitePermission,
@@ -156,6 +158,7 @@ class GenerarAgendaIAView(APIView):
 
     permission_classes = [IsAdminOrComitePermission]
 
+    @extend_schema(request=None, responses={201: OBJETO})
     def post(self, request):
         conferencia = Conferencia.objects.vigente()
         if conferencia is None:
@@ -307,9 +310,11 @@ class PublicarAgendaView(APIView):
             raise SinEdicionVigente("No hay una edición de la conferencia vigente.")
         return conferencia
 
+    @extend_schema(responses=OBJETO)
     def get(self, request):
         return Response(resumen_publicacion(self.conferencia_vigente()))
 
+    @extend_schema(request=PublicarAgendaSerializer, responses=OBJETO)
     def patch(self, request):
         datos = PublicarAgendaSerializer(data=request.data)
         datos.is_valid(raise_exception=True)
@@ -367,6 +372,7 @@ class AgendaGeneralView(APIView):
     autenticado y validación del encabezado X-Rol-Activo (HU-04).
     """
 
+    @extend_schema(responses=OBJETO)
     def get(self, request):
         conferencia = Conferencia.objects.vigente()
         if conferencia is None:

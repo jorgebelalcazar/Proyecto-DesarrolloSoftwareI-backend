@@ -18,9 +18,9 @@ import logging
 
 from django.db import IntegrityError, transaction
 from django.db.models import Max
-from django.utils import timezone
 from django_filters.rest_framework import DjangoFilterBackend
-from rest_framework import generics, status
+from drf_spectacular.utils import extend_schema, inline_serializer
+from rest_framework import generics, serializers, status
 from rest_framework.filters import SearchFilter
 from rest_framework.parsers import JSONParser, MultiPartParser
 from rest_framework.response import Response
@@ -60,6 +60,13 @@ from .serializers import (
     VersionFinalSerializer,
         anotar_motivo_no_seleccionado,
     guardar_coautores,
+)
+
+
+# Forma de la respuesta de coautores para la documentación OpenAPI (HU-44).
+RESPUESTA_COAUTORES = inline_serializer(
+    "CoautoresDelArticulo",
+    {"articulo": serializers.IntegerField(), "coautores": CoautorSerializer(many=True)},
 )
 
 logger = logging.getLogger(__name__)
@@ -243,9 +250,11 @@ class CoautoresArticuloView(generics.GenericAPIView):
             "coautores": CoautorSerializer(articulo.coautores.all(), many=True).data,
         })
 
+    @extend_schema(responses=RESPUESTA_COAUTORES)
     def get(self, request, pk):
         return self.respuesta(self.get_object())
 
+    @extend_schema(request=CoautoresArticuloSerializer, responses=RESPUESTA_COAUTORES)
     def put(self, request, pk):
         # Paso 1: buscar el artículo y revisar los permisos (404 o 403).
         articulo = self.get_object()
@@ -299,6 +308,9 @@ class MisArticulosView(generics.ListAPIView):
     serializer_class = ArticuloResumenSerializer
     pagination_class = PaginacionEstandar
     permission_classes = [RequiereRolActivo]
+    # Solo para la documentación OpenAPI: indica el modelo sin consultar nada.
+    # Los datos reales salen de get_queryset (filtrado por el usuario del token).
+    queryset = Articulo.objects.none()
     roles_permitidos = [Rol.Nombre.AUTOR]
 
     # Filtros por estado y línea temática; un valor inválido responde 400.

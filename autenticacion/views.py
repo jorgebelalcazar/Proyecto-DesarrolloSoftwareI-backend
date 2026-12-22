@@ -11,7 +11,8 @@ Vistas (endpoints) de la autenticación.
 """
 
 from django.contrib.auth.models import update_last_login
-from rest_framework import status
+from drf_spectacular.utils import extend_schema, inline_serializer
+from rest_framework import serializers, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
@@ -20,6 +21,7 @@ from rest_framework_simplejwt.exceptions import TokenError
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from core.limites import LimitarIntentosMixin
+from core.openapi import MENSAJE
 from usuarios.models import CodigoRecuperacion
 
 from .excepciones import PinInvalido, ServicioCorreoNoDisponible, SesionNoValida
@@ -37,6 +39,21 @@ from .serializers import (
     SolicitarPinSerializer,
     UsuarioSesionSerializer,
     VerificarPinSerializer,
+)
+
+
+# Formas de respuesta para la documentación OpenAPI (HU-44).
+RESPUESTA_LOGIN = inline_serializer(
+    "RespuestaLogin",
+    {
+        "access": serializers.CharField(),
+        "refresh": serializers.CharField(),
+        "usuario": UsuarioSesionSerializer(),
+    },
+)
+RESPUESTA_PIN_SOLICITADO = inline_serializer(
+    "PinSolicitado",
+    {"detail": serializers.CharField(), "vigencia_minutos": serializers.IntegerField()},
 )
 
 # Respuesta única de la solicitud del PIN: es la misma exista o no el correo.
@@ -71,6 +88,7 @@ class LoginView(LimitarIntentosMixin, APIView):
     # un token viejo o vencido, no debe impedir que el usuario inicie sesión.
     authentication_classes = []
 
+    @extend_schema(request=LoginSerializer, responses={200: RESPUESTA_LOGIN})
     def post(self, request):
         # Paso 1: validar datos, CAPTCHA y credenciales.
         # Si algo falla, DRF responde automáticamente con 400, 401 o 503.
@@ -110,6 +128,7 @@ class SesionView(APIView):
     del usuario a partir del token guardado.
     """
 
+    @extend_schema(responses=UsuarioSesionSerializer)
     def get(self, request):
         # request.user es el usuario que DRF identificó a partir del token.
         return Response(UsuarioSesionSerializer(request.user).data)
@@ -140,6 +159,7 @@ class SolicitarPinView(LimitarIntentosMixin, APIView):
     # Límite por IP: evita llenar de correos la bandeja de otras personas.
     throttle_scope = "solicitar_pin"
 
+    @extend_schema(request=SolicitarPinSerializer, responses={200: RESPUESTA_PIN_SOLICITADO})
     def post(self, request):
         # Paso 1: validar el correo y el CAPTCHA (400 o 503 si fallan).
         serializer = SolicitarPinSerializer(data=request.data, context={"request": request})
@@ -189,6 +209,7 @@ class VerificarPinView(LimitarIntentosMixin, APIView):
     # El mismo alcance que confirmar-pin: los dos endpoints suman al mismo límite.
     throttle_scope = "confirmar_pin"
 
+    @extend_schema(request=VerificarPinSerializer, responses={200: MENSAJE})
     def post(self, request):
         # Paso 1: validar el formato (400 por campo si falla; no gasta intentos).
         serializer = VerificarPinSerializer(data=request.data)
@@ -237,6 +258,7 @@ class ConfirmarPinView(LimitarIntentosMixin, APIView):
     # pide PIN tras PIN para probar combinaciones.
     throttle_scope = "confirmar_pin"
 
+    @extend_schema(request=ConfirmarPinSerializer, responses={200: MENSAJE})
     def post(self, request):
         # Paso 1: validar el formato (400 por campo si falla; no gasta intentos).
         serializer = ConfirmarPinSerializer(data=request.data)
@@ -294,6 +316,7 @@ class LogoutView(APIView):
     # inválido no debe impedir que el usuario cierre su sesión.
     authentication_classes = []
 
+    @extend_schema(request=LogoutSerializer, responses={204: None})
     def post(self, request):
         # Paso 1: validar que llegue el campo "refresh" (400 si falta).
         serializer = LogoutSerializer(data=request.data)
