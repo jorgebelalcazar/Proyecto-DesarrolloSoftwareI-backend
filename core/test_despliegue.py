@@ -4,9 +4,9 @@ Pruebas de la configuración de producción (HU-44).
 Cubren:
   - settings.py lee del entorno los dominios (ALLOWED_HOSTS, CORS y CSRF) y
     agrega solo el dominio que Render escribe en RENDER_EXTERNAL_HOSTNAME.
-  - PRODUCCION=True activa HTTPS (redirección, cookies seguras y HSTS) y
-    WhiteNoise, sin alertas en "check --deploy"; en local y en las pruebas
-    queda apagado.
+  - PRODUCCION=True activa HTTPS (redirección, cookies seguras y HSTS),
+    WhiteNoise y respuestas solo en JSON, sin alertas en "check --deploy";
+    en local y en las pruebas queda apagado.
   - /api/salud/ no se redirige a HTTPS, para el chequeo interno de Render.
   - Brevo por API: el PIN de recuperación sale por HTTPS con la clave en el
     encabezado "api-key", y si Brevo lo rechaza, responde 503 sin guardar el PIN.
@@ -124,6 +124,16 @@ class SettingsDeProduccionTests(SimpleTestCase):
         self.assertEqual(
             valores["MIDDLEWARE"][seguridad + 1], "whitenoise.middleware.WhiteNoiseMiddleware"
         )
+
+    def test_en_produccion_la_api_responde_solo_json(self):
+        local = leer_settings("REST_FRAMEWORK")["REST_FRAMEWORK"]
+        produccion = leer_settings("REST_FRAMEWORK", PRODUCCION="True")["REST_FRAMEWORK"]
+
+        self.assertEqual(
+            produccion["DEFAULT_RENDERER_CLASSES"], ["rest_framework.renderers.JSONRenderer"]
+        )
+        # En local se conserva la vista navegable de DRF para probar a mano.
+        self.assertNotIn("DEFAULT_RENDERER_CLASSES", local)
 
     def test_check_deploy_no_tiene_alertas_en_produccion(self):
         salida = subprocess.run(
