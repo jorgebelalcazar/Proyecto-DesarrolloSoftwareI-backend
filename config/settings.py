@@ -362,6 +362,11 @@ if PRODUCCION:
     # HSTS: el navegador recuerda por 1 hora que el sitio solo usa HTTPS.
     # Es corto a propósito; se puede subir cuando el despliegue esté estable.
     SECURE_HSTS_SECONDS = 3600
+    # La API responde solo JSON. La vista navegable de DRF (la página que se
+    # ve al abrir un endpoint en el navegador) mostraría la documentación
+    # interna de cada endpoint; en local se mantiene, porque ayuda a probar.
+    REST_FRAMEWORK["DEFAULT_RENDERER_CLASSES"] = ["rest_framework.renderers.JSONRenderer"]
+
     # check --deploy sugiere HSTS para los subdominios y la lista "preload"
     # de los navegadores. No aplican: el dominio es de Render (onrender.com),
     # no nuestro, y la lista preload exige ser dueño del dominio.
