@@ -8,3 +8,5 @@ db.sqlite3
 .vscode/
 # Estáticos que genera collectstatic en el despliegue (build.sh)
 staticfiles/
+# Reportes de la prueba de carga (scripts/prueba_carga.py)
+reporte_carga_*.md
