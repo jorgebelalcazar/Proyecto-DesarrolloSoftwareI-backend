@@ -27,13 +27,11 @@ from django.db import transaction
 from django.db.models import Count, Exists, OuterRef, Q
 from django.utils import timezone
 
-from articulos.models import Articulo, VersionArticulo
+from articulos.models import Articulo, HistorialEstado, VersionArticulo
 
-from .excepciones import AsignacionNoDisponible
+from .excepciones import AsignacionNoDisponible, JuradosInvalidos
 from .models import Revision
 from .reglas import JURADOS_POR_ARTICULO, correos_en_conflicto, miembros_del_comite, tiene_conflicto
-from articulos.models import Articulo, HistorialEstado, VersionArticulo
-from .excepciones import AsignacionNoDisponible, JuradosInvalidos
 
 
 def validar_disponibilidad(conferencia):
