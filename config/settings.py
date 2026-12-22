@@ -72,6 +72,7 @@ INSTALLED_APPS = [
     "agenda",  # Salas y agenda del evento (HU-35 a HU-40)
     "dashboard",  # Dashboards con indicadores por rol (HU-41 a HU-43)
     "anymail",  # Envío de correos por API (Brevo) en producción (HU-44)
+    "drf_spectacular",  # Documentación OpenAPI y Swagger UI en /api/docs/ (HU-44)
 ]
 
 
@@ -113,10 +114,6 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 # Database
 # https://docs.djangoproject.com/en/5.2/ref/settings/#databases
-
-DATABASES = {
-    "default": dj_database_url.config(conn_max_age=600, ssl_require=True)
-}
 
 # En Render, DATABASE_URL es la del "Session pooler" de Supabase (IPv4): la
 # conexión directa de Supabase es solo IPv6 y Render no la alcanza.
@@ -232,6 +229,8 @@ REST_FRAMEWORK = {
     #     el proxy de Render. Las que el cliente escriba antes se ignoran,
     #     así nadie esquiva el límite inventando ese encabezado.
     "NUM_PROXIES": int(os.getenv("NUM_PROXIES", "0")),
+    # Genera el esquema OpenAPI a partir de las vistas y serializers (HU-44).
+    "DEFAULT_SCHEMA_CLASS": "drf_spectacular.openapi.AutoSchema",
 }
 
 # ---------------------------------------------------------------------------
@@ -271,6 +270,68 @@ SIMPLE_JWT = {
     # el del ladrón ya no sirve.
     "ROTATE_REFRESH_TOKENS": True,
     "BLACKLIST_AFTER_ROTATION": True,
+}
+
+# ---------------------------------------------------------------------------
+# Documentación de la API: OpenAPI 3 + Swagger UI (HU-44)
+# ---------------------------------------------------------------------------
+# drf-spectacular lee las vistas y serializers y arma el esquema solo:
+#   /api/esquema/  esquema OpenAPI (YAML; ?format=json para JSON)
+#   /api/docs/     Swagger UI para leer y probar cada endpoint
+# La documentación es pública, pero los endpoints siguen protegidos: para
+# probarlos hay que pegar el token en "Authorize".
+SPECTACULAR_SETTINGS = {
+    "TITLE": "Nexo API",
+    "DESCRIPTION": (
+        "API de Nexo: gestión de la parte científica de una conferencia "
+        "(usuarios, ediciones, postulación de artículos, arbitraje, agenda y "
+        "dashboards). Proyecto de Desarrollo de Software I, Universidad del Valle.\n\n"
+        "**Cómo probar los endpoints protegidos**\n"
+        "1. `POST /api/auth/login/` con correo, clave y captcha devuelve `access` y `refresh`.\n"
+        "2. Botón **Authorize**: en `jwtAuth` pega solo el `access` (sin \"Bearer\").\n"
+        "3. En `rolActivo` escribe el rol con el que actúas: `ADMIN`, `COMITE`, "
+        "`AUTOR` o `JURADO`. Es opcional si el usuario tiene un solo rol.\n\n"
+        "El token de acceso dura 30 minutos; `POST /api/auth/refresh/` entrega uno nuevo."
+    ),
+    "VERSION": "1.0.0",
+    # El esquema no se lista a sí mismo como endpoint.
+    "SERVE_INCLUDE_SCHEMA": False,
+    # Cualquiera puede ver la documentación; probar los endpoints exige token.
+    "SERVE_PERMISSIONS": ["rest_framework.permissions.AllowAny"],
+    # Separa el cuerpo de la petición del de la respuesta (campos de solo
+    # lectura y archivos PDF se muestran bien en cada lado).
+    "COMPONENT_SPLIT_REQUEST": True,
+    # Nombres claros para las listas de opciones que se llaman igual en
+    # varios modelos (estado, decision).
+    "ENUM_NAME_OVERRIDES": {
+        "EstadoArticuloEnum": "articulos.models.Articulo.Estado",
+        "EstadoRevisionEnum": "revisiones.models.Revision.Estado",
+        "DecisionRevisionEnum": "revisiones.models.Revision.Decision",
+        "DecisionAvalEnum": "revisiones.models.Aval.Decision",
+        # Sesion y Presentacion usan las mismas opciones (BORRADOR, PUBLICADA).
+        "EstadoAgendaEnum": "agenda.models.Sesion.Estado",
+    },
+    # El encabezado X-Rol-Activo (HU-04) como segunda credencial en Authorize.
+    "APPEND_COMPONENTS": {
+        "securitySchemes": {
+            "rolActivo": {
+                "type": "apiKey",
+                "in": "header",
+                "name": "X-Rol-Activo",
+                "description": "Rol con el que actúa el usuario: ADMIN, COMITE, AUTOR o JURADO.",
+            }
+        }
+    },
+    "POSTPROCESSING_HOOKS": [
+        "drf_spectacular.hooks.postprocess_schema_enums",
+        "core.openapi.agregar_rol_activo",
+    ],
+    "SWAGGER_UI_SETTINGS": {
+        # Recuerda el token al recargar la página y muestra cuánto tardó cada petición.
+        "persistAuthorization": True,
+        "displayRequestDuration": True,
+        "filter": True,
+    },
 }
 
 # ---------------------------------------------------------------------------
