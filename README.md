@@ -14,7 +14,7 @@ Proyecto del curso **Desarrollo de Software I** · Universidad del Valle · 2026
 
 ## Calidad
 
-- **820 pruebas automatizadas** (`python manage.py test`), en SQLite y PostgreSQL.
+- **828 pruebas automatizadas** (`python manage.py test`), en SQLite y PostgreSQL.
 - **Integración continua:** GitHub Actions corre todas las pruebas en cada Pull Request.
 - **Documentación OpenAPI 3** generada desde el código, sin errores ni advertencias (una prueba lo verifica).
 - **98 % de cobertura** de código (sin contar migraciones ni pruebas).
@@ -92,6 +92,8 @@ python manage.py test                 # todas (SQLite en memoria, sin tocar Supa
 python manage.py test agenda -v 2     # una app
 python manage.py spectacular --validate --file esquema.yml   # exporta el esquema OpenAPI
 ```
+
+**Datos de la demo:** `python manage.py limpiar_datos_prueba --conservar <correo>` borra los datos de prueba (pide escribir BORRAR) y `python manage.py sembrar_demo --correo <correo> --pdfs <carpeta>` carga usuarios, edición y artículos en cada etapa del proceso, usando la API con sus mismas reglas.
 
 **CI:** `.github/workflows/pruebas.yml` corre las pruebas en cada Pull Request y en cada push a `main`.
 
